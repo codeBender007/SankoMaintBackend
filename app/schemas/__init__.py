@@ -1,9 +1,23 @@
 from app.schemas.auth import (
+    AuthMeResponse,
     AuthUserProfile,
     LoginRequest,
     LoginResponse,
     LogoutResponse,
     RoleSummary,
+)
+from app.schemas.role import (
+    PermissionCatalogResponse,
+    PermissionFlatItem,
+    PermissionItem,
+    PermissionModule,
+    RoleCreate,
+    RoleDeleteResponse,
+    RoleDetailOut,
+    RoleListResponse,
+    RoleMutationResponse,
+    RoleSingleResponse,
+    RoleUpdate,
 )
 from app.schemas.user import (
     UserCreate,
@@ -18,11 +32,23 @@ from app.schemas.user import (
 )
 
 __all__ = [
+    "AuthMeResponse",
     "AuthUserProfile",
     "LoginRequest",
     "LoginResponse",
     "LogoutResponse",
+    "PermissionCatalogResponse",
+    "PermissionFlatItem",
+    "PermissionItem",
+    "PermissionModule",
+    "RoleCreate",
+    "RoleDeleteResponse",
+    "RoleDetailOut",
+    "RoleListResponse",
+    "RoleMutationResponse",
+    "RoleSingleResponse",
     "RoleSummary",
+    "RoleUpdate",
     "UserCreate",
     "UserDeleteResponse",
     "UserListResponse",

@@ -11,6 +11,7 @@ from app.core.security import (
 )
 from app.models.user import Role, User
 from app.schemas.auth import (
+    AuthMeResponse,
     AuthUserProfile,
     LoginRequest,
     LoginResponse,
@@ -19,6 +20,33 @@ from app.schemas.auth import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+
+
+def _build_auth_user_and_role(user: User) -> tuple[AuthUserProfile, RoleSummary]:
+    role = user.role
+    user_profile = AuthUserProfile(
+        userId=user.user_id,
+        employeeCode=user.employee_code,
+        fullName=user.full_name,
+        email=user.email,
+        phoneNumber=user.phone_number,
+        department=user.department,
+        plant=user.plant,
+        roleId=user.role_id,
+        roleName=role.role_name,
+        status=user.status,
+        lastLoginAt=user.last_login_at,
+        createdAt=user.created_at,
+        updatedAt=user.updated_at,
+    )
+    role_summary = RoleSummary(
+        roleId=role.role_id,
+        roleName=role.role_name,
+        description=role.description,
+        isDefault=bool(role.is_default),
+        isProtected=bool(role.is_protected),
+    )
+    return user_profile, role_summary
 
 
 @router.post("/login", response_model=LoginResponse, status_code=status.HTTP_200_OK)
@@ -51,14 +79,14 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse
     db.commit()
     db.refresh(user)
 
-    role = user.role
+    user_profile, role_summary = _build_auth_user_and_role(user)
     permissions = get_role_permissions(db, user.role_id)
 
     token_payload = {
         "sub": str(user.user_id),
         "employee_code": user.employee_code,
         "role_id": user.role_id,
-        "role_name": role.role_name,
+        "role_name": role_summary.roleName,
         "token_version": user.token_version,
     }
     access_token = create_access_token(token_payload)
@@ -69,28 +97,23 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse
         token=access_token,
         access_token=access_token,
         token_type="bearer",
-        user=AuthUserProfile(
-            userId=user.user_id,
-            employeeCode=user.employee_code,
-            fullName=user.full_name,
-            email=user.email,
-            phoneNumber=user.phone_number,
-            department=user.department,
-            plant=user.plant,
-            roleId=user.role_id,
-            roleName=role.role_name,
-            status=user.status,
-            lastLoginAt=user.last_login_at,
-            createdAt=user.created_at,
-            updatedAt=user.updated_at,
-        ),
-        role=RoleSummary(
-            roleId=role.role_id,
-            roleName=role.role_name,
-            description=role.description,
-            isDefault=bool(role.is_default),
-            isProtected=bool(role.is_protected),
-        ),
+        user=user_profile,
+        role=role_summary,
+        permissions=permissions,
+    )
+
+
+@router.get("/me", response_model=AuthMeResponse, status_code=status.HTTP_200_OK)
+def get_me(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AuthMeResponse:
+    user_profile, role_summary = _build_auth_user_and_role(current_user)
+    permissions = get_role_permissions(db, current_user.role_id)
+    return AuthMeResponse(
+        success=True,
+        user=user_profile,
+        role=role_summary,
         permissions=permissions,
     )
 

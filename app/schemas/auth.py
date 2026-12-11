@@ -58,6 +58,13 @@ class LoginResponse(BaseModel):
     permissions: list[str] = Field(default_factory=list)
 
 
+class AuthMeResponse(BaseModel):
+    success: bool = True
+    user: AuthUserProfile
+    role: RoleSummary
+    permissions: list[str] = Field(default_factory=list)
+
+
 class LogoutResponse(BaseModel):
     success: bool = True
     message: str
