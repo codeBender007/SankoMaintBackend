@@ -2,19 +2,40 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import io
+import math
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import openpyxl
 import xlrd
 
-from app.schemas.machine import clean_optional_str, clean_serial_no
+from app.schemas.machine import (
+    clean_machine_sr_no,
+    clean_optional_str,
+    clean_serial_no,
+)
 
 _HEADER_ALIASES: dict[str, set[str]] = {
     "Sno": {"sno", "sr", "srno", "no", "itemno"},
-    "MachineName": {"machinename", "equipmentname", "name", "machinedescription"},
+    "MachineName": {
+        "machinename",
+        "equipmentname",
+        "name",
+        "machinedescription",
+        "description",
+    },
     "Category": {"category", "cat"},
-    "MachineSrNo": {"machinesrno", "machinesr", "mcsno", "mcno", "serialref"},
+    "MachineSrNo": {
+        "machinesrno",
+        "machinesr",
+        "machinesrnumber",
+        "machineno",
+        "mcsrno",
+        "mcsr",
+        "mcsno",
+        "mcno",
+        "serialref",
+    },
     "Model": {"model", "modelno", "modelname"},
     "Make": {"make", "manufacturer", "brand"},
     "Type": {"type", "machinetype", "drivetype"},
@@ -22,30 +43,45 @@ _HEADER_ALIASES: dict[str, set[str]] = {
     "YearOfManu": {
         "yearofmanu",
         "yearofmanufacture",
+        "yearofmanufacturing",
         "yearofmfg",
         "mfgyear",
+        "mfgdate",
         "year",
         "yom",
     },
-    "InstalLDate": {
+    "InstallDate": {
         "installationdate",
         "installdate",
         "instdate",
         "dateofinstallation",
+        "dateofinst",
         "commissioneddate",
     },
     "MaxConnect": {
         "maxconnectedload",
+        "maxconnectedloadkw",
+        "maxconnectedloadkva",
         "maximumconnectedload",
+        "maximumconnectedloadkw",
         "maxconnect",
         "maxload",
+        "maxloadkw",
+        "maxloadkva",
         "connectedload",
         "connectedloadkw",
+        "connectedloadkva",
         "load",
+        "loadkw",
+        "powerkw",
     },
     "ApproxCostInr": {
         "approxcostinrincr",
         "approxcostinr",
+        "approxcostinrs",
+        "approxcostrs",
+        "approxcostinlakh",
+        "approxcostinlakhs",
         "approxcost",
         "approximatecost",
         "costinr",
@@ -64,21 +100,37 @@ _DOC_METADATA_PATTERNS = (
     re.compile(r"^effective\s*date\b", re.IGNORECASE),
 )
 
-_FOOTER_MARKERS = (
+_HARD_FOOTER_MARKERS = (
     "category define",
     "revision history",
     "prepared by",
     "checked by",
     "approved by",
+)
+
+_SKIP_SUMMARY_MARKERS = (
     "total load",
     "maximum recorded load",
+    "grand total",
+    "sub total",
+    "subtotal",
 )
+
+_MAIN_SECTION_RE = re.compile(r"\(+\s*main\s*\)*", re.IGNORECASE)
+_AUX_SECTION_RE = re.compile(r"\(+\s*auxiliary\b", re.IGNORECASE)
+
+_MAIN_CLEAN_RE = re.compile(r"\s*(?:\(\s*)+main\b.*$", re.IGNORECASE)
+_AUX_CLEAN_RE = re.compile(r"\s*(?:\(\s*)+auxiliary\b.*$", re.IGNORECASE)
+
+_EMPTY_VALUE_TOKENS = {"n/a", "na", "nil", "none", "-", "--", "—"}
 
 _DATE_FORMATS = (
     "%d.%m.%Y",
+    "%d.%m.%Y %H:%M:%S",
     "%d-%m-%Y",
     "%d/%m/%Y",
     "%Y-%m-%d",
+    "%Y-%m-%d %H:%M:%S",
     "%Y/%m/%d",
     "%d.%m.%y",
     "%d-%m-%y",
@@ -95,7 +147,10 @@ _EXCEL_EPOCH = date(1899, 12, 30)
 @dataclass
 class ParsedMachineRow:
     row_number: int
-    MainMachine: Optional[str]
+    row_type: Literal["MAIN", "SUB"]
+    main_block_index: int
+    MainMachine: str
+    SubCategory: Optional[str]
     Sno: Optional[int]
     MachineName: str
     Category: Optional[str]
@@ -105,7 +160,7 @@ class ParsedMachineRow:
     Type: Optional[str]
     SerialNo: Optional[str]
     YearOfManu: Optional[int]
-    InstalLDate: Optional[date]
+    InstallDate: Optional[date]
     MaxConnect: Optional[str]
     ApproxCostInr: Optional[Decimal]
 
@@ -113,8 +168,11 @@ class ParsedMachineRow:
 @dataclass
 class RowParseIssue:
     row_number: int
+    row_type: Optional[str]
     main_machine: Optional[str]
+    sub_category: Optional[str]
     machine_name: Optional[str]
+    machine_sr_no: Optional[str]
     serial_no: Optional[str]
     reason: str
 
@@ -124,8 +182,17 @@ class ExcelParseResult:
     sheet_name: str
     rows: list[ParsedMachineRow] = field(default_factory=list)
     detected_main_machines: list[str] = field(default_factory=list)
+    detected_sub_categories: list[str] = field(default_factory=list)
     warnings: list[RowParseIssue] = field(default_factory=list)
     errors: list[RowParseIssue] = field(default_factory=list)
+
+    @property
+    def main_rows(self) -> list[ParsedMachineRow]:
+        return [row for row in self.rows if row.row_type == "MAIN"]
+
+    @property
+    def sub_rows(self) -> list[ParsedMachineRow]:
+        return [row for row in self.rows if row.row_type == "SUB"]
 
 
 def _normalize_header(raw_value: Any) -> str:
@@ -165,9 +232,32 @@ def _is_document_metadata_row(non_empty_texts: list[str]) -> bool:
     return False
 
 
-def _is_footer_row(non_empty_texts: list[str]) -> bool:
+def _is_hard_footer_row(non_empty_texts: list[str]) -> bool:
     joined = " ".join(t.lower() for t in non_empty_texts)
-    return any(marker in joined for marker in _FOOTER_MARKERS)
+    return any(marker in joined for marker in _HARD_FOOTER_MARKERS)
+
+
+def _is_skip_summary_row(non_empty_texts: list[str]) -> bool:
+    joined = " ".join(t.lower() for t in non_empty_texts)
+    return any(marker in joined for marker in _SKIP_SUMMARY_MARKERS)
+
+
+def _clean_main_section_name(raw_label: str) -> Optional[str]:
+    stripped = _MAIN_CLEAN_RE.sub("", raw_label).strip(" (-:\t")
+    cleaned = clean_optional_str(stripped, max_length=300)
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"\bASEEMBLY\b", "ASSEMBLY", cleaned, flags=re.IGNORECASE)
+    return clean_optional_str(cleaned, max_length=300)
+
+
+def _clean_sub_category_name(raw_label: str) -> Optional[str]:
+    stripped = _AUX_CLEAN_RE.sub("", raw_label).strip(" (-:\t")
+    cleaned = clean_optional_str(stripped, max_length=300)
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"\bTEMPERAURE\b", "TEMPERATURE", cleaned, flags=re.IGNORECASE)
+    return clean_optional_str(cleaned, max_length=300)
 
 
 def _parse_sno(value: Any) -> Optional[int]:
@@ -176,6 +266,8 @@ def _parse_sno(value: Any) -> Optional[int]:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
         return int(value) if value.is_integer() else None
     text = clean_optional_str(value)
     if not text:
@@ -192,8 +284,14 @@ def _parse_year(value: Any) -> tuple[Optional[int], Optional[str]]:
         return None, None
     if isinstance(value, (datetime, date)):
         yr = value.year
-        return (yr, None) if 1900 <= yr <= 2100 else (None, f"Year '{yr}' out of valid range; stored as NULL.")
+        return (
+            (yr, None)
+            if 1900 <= yr <= 2100
+            else (None, f"Year '{yr}' out of valid range; stored as NULL.")
+        )
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None, None
         num = int(value)
         if num == 0:
             return None, None
@@ -210,12 +308,16 @@ def _parse_year(value: Any) -> tuple[Optional[int], Optional[str]]:
     if not text:
         return None, None
     cleaned = text.rstrip("*").strip()
-    if cleaned == "0" or cleaned.lower() in {"n/a", "na", "nil", "-", "--", "—"}:
+    if cleaned == "0" or cleaned.lower() in _EMPTY_VALUE_TOKENS:
         return None, None
 
     if re.fullmatch(r"\d{4}", cleaned):
         yr = int(cleaned)
-        return (yr, None) if 1900 <= yr <= 2100 else (None, f"Year '{cleaned}' out of range; stored as NULL.")
+        return (
+            (yr, None)
+            if 1900 <= yr <= 2100
+            else (None, f"Year '{cleaned}' out of range; stored as NULL.")
+        )
 
     # Handle ranges like "2017-18" or "2012/13"
     range_match = re.fullmatch(r"(\d{4})\s*[-/]\s*\d{2,4}", cleaned)
@@ -224,7 +326,7 @@ def _parse_year(value: Any) -> tuple[Optional[int], Optional[str]]:
         if 1900 <= yr <= 2100:
             return yr, None
 
-    # Handle "Jun-17", "June 2017", "17-Jun"
+    # Handle "Jun-17", "June 2017"
     mmm_yy_match = re.fullmatch(r"[A-Za-z]{3,9}[-/ ](\d{2}|\d{4})", cleaned)
     if mmm_yy_match:
         raw_yr = mmm_yy_match.group(1)
@@ -232,8 +334,8 @@ def _parse_year(value: Any) -> tuple[Optional[int], Optional[str]]:
         if 1900 <= yr <= 2100:
             return yr, None
 
-    # Fallback: extract any 4-digit year 19xx or 20xx
-    any_year = re.search(r"\b(19\d{2}|20\d{2})\b", cleaned)
+    # Fallback: extract 4-digit year from strings like "2017-06-01 00:00:00"
+    any_year = re.search(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)", cleaned)
     if any_year:
         return int(any_year.group(1)), None
 
@@ -248,16 +350,20 @@ def _parse_install_date(value: Any) -> tuple[Optional[date], Optional[str]]:
     if isinstance(value, date):
         return value, None
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None, None
         num = int(value)
+        if num == 0:
+            return None, None
         if 1000 <= num <= 100000:
             return _EXCEL_EPOCH + timedelta(days=num), None
-        return None, f"Unparseable InstalLDate serial '{value}'; stored as NULL."
+        return None, f"Unparseable InstallDate serial '{value}'; stored as NULL."
 
     text = clean_optional_str(value)
     if not text:
         return None, None
     cleaned = text.rstrip("*").strip()
-    if cleaned.lower() in {"n/a", "na", "nil", "-", "--", "—"}:
+    if cleaned == "0" or cleaned.lower() in _EMPTY_VALUE_TOKENS:
         return None, None
 
     for fmt in _DATE_FORMATS:
@@ -266,15 +372,19 @@ def _parse_install_date(value: Any) -> tuple[Optional[date], Optional[str]]:
         except ValueError:
             continue
 
-    return None, f"Unparseable InstalLDate '{cleaned}'; stored as NULL."
+    return None, f"Unparseable InstallDate '{cleaned}'; stored as NULL."
 
 
 def _parse_approx_cost(value: Any) -> tuple[Optional[Decimal], Optional[str]]:
     if value is None or isinstance(value, bool):
         return None, None
     if isinstance(value, Decimal):
+        if value.is_nan() or value.is_infinite():
+            return None, f"Invalid ApproxCostInr '{value}'; stored as NULL."
         return value.quantize(Decimal("0.01")), None
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None, f"Invalid ApproxCostInr '{value}'; stored as NULL."
         try:
             dec = Decimal(str(value))
             if dec < 0:
@@ -287,7 +397,7 @@ def _parse_approx_cost(value: Any) -> tuple[Optional[Decimal], Optional[str]]:
     if not text:
         return None, None
     stripped = re.sub(r"(?i)(inr|rs\.?|cr\.?|₹|,|\s)", "", text)
-    if not stripped or stripped in {"-", "--", "—", "n/a", "na"}:
+    if not stripped or stripped.lower() in _EMPTY_VALUE_TOKENS:
         return None, None
     try:
         dec = Decimal(stripped)
@@ -296,6 +406,26 @@ def _parse_approx_cost(value: Any) -> tuple[Optional[Decimal], Optional[str]]:
         return dec.quantize(Decimal("0.01")), None
     except InvalidOperation:
         return None, f"Invalid ApproxCostInr '{text}'; stored as NULL."
+
+
+def _score_sheet_rows(sheet_title: str, rows_iter: Any, is_active: bool) -> tuple[int, int, int, int]:
+    """Score a candidate sheet for (Main)/(Auxiliary section markers."""
+    main_hits = 0
+    aux_hits = 0
+    for row_vals in rows_iter:
+        for cell_val in row_vals:
+            if not isinstance(cell_val, str):
+                continue
+            if _AUX_SECTION_RE.search(cell_val):
+                aux_hits += 1
+            elif _MAIN_SECTION_RE.search(cell_val):
+                main_hits += 1
+
+    has_both = 1 if (main_hits > 0 and aux_hits > 0) else 0
+    total_hits = main_hits + aux_hits
+    is_revised = 1 if "revised" in sheet_title.lower() else 0
+    active_bonus = 1 if is_active else 0
+    return (has_both, total_hits, is_revised, active_bonus)
 
 
 def _read_excel_matrix(
@@ -317,8 +447,26 @@ def _read_excel_matrix(
                 raise ValueError(f"Sheet '{requested_sheet}' not found in workbook.")
             sheet = wb.sheet_by_name(requested_sheet)
         else:
-            visible_sheets = [wb.sheet_by_index(i) for i in range(wb.nsheets) if wb.sheet_by_index(i).visibility == 0]
-            sheet = visible_sheets[0] if visible_sheets else wb.sheet_by_index(0)
+            candidates = [
+                wb.sheet_by_index(i)
+                for i in range(wb.nsheets)
+                if wb.sheet_by_index(i).visibility == 0
+            ]
+            if not candidates:
+                candidates = [wb.sheet_by_index(i) for i in range(wb.nsheets)]
+
+            best_sheet = candidates[0]
+            best_score = (-1, -1, -1, -1)
+            for idx, candidate in enumerate(candidates):
+                row_gen = (
+                    [candidate.cell_value(r, c) for c in range(candidate.ncols)]
+                    for r in range(candidate.nrows)
+                )
+                score = _score_sheet_rows(candidate.name, row_gen, is_active=(idx == 0))
+                if score > best_score:
+                    best_score = score
+                    best_sheet = candidate
+            sheet = best_sheet
 
         for rlo, rhi, clo, chi in getattr(sheet, "merged_cells", []):
             if (chi - clo) >= 2:
@@ -352,7 +500,21 @@ def _read_excel_matrix(
         ws = wb[requested_sheet]
     else:
         visible = [wb[name] for name in wb.sheetnames if wb[name].sheet_state == "visible"]
-        ws = visible[0] if visible else wb.active
+        candidates = visible if visible else [wb[name] for name in wb.sheetnames]
+        active_title = wb.active.title if wb.active is not None else None
+
+        best_ws = candidates[0]
+        best_score = (-1, -1, -1, -1)
+        for candidate in candidates:
+            score = _score_sheet_rows(
+                candidate.title,
+                candidate.iter_rows(values_only=True),
+                is_active=(candidate.title == active_title),
+            )
+            if score > best_score:
+                best_score = score
+                best_ws = candidate
+        ws = best_ws
 
     for merged_range in ws.merged_cells.ranges:
         if (merged_range.max_col - merged_range.min_col) >= 1:
@@ -376,6 +538,47 @@ def _next_non_empty_row(
     return None
 
 
+def _detect_section_header(
+    non_empty_pairs: list[tuple[int, str]],
+    distinct_texts: list[str],
+    excel_row_num: int,
+    merged_rows: set[int],
+    followed_by_header: bool,
+) -> Optional[tuple[Literal["MAIN", "SUB"], str]]:
+    """
+    Detect whether a row is a (Main) or (Auxiliary section header.
+    Returns ('MAIN', cleaned_main_name) or ('SUB', cleaned_sub_category), or None.
+    """
+    is_merged_banner = excel_row_num in merged_rows
+
+    # Check explicit (Auxiliary / (Main) markers on banner-like rows
+    if len(distinct_texts) == 1 or (
+        len(distinct_texts) <= 2 and (is_merged_banner or followed_by_header or non_empty_pairs[0][0] <= 1)
+    ):
+        for text in distinct_texts:
+            if _AUX_SECTION_RE.search(text):
+                cleaned_sub = _clean_sub_category_name(text)
+                if cleaned_sub:
+                    return ("SUB", cleaned_sub)
+            if _MAIN_SECTION_RE.search(text):
+                cleaned_main = _clean_main_section_name(text)
+                if cleaned_main:
+                    return ("MAIN", cleaned_main)
+
+    # Fallback: single-text section banner directly preceding a table header row
+    if len(distinct_texts) == 1 and followed_by_header:
+        candidate_label = distinct_texts[0]
+        if re.search(r"[A-Za-z]", candidate_label):
+            cleaned_main = clean_optional_str(candidate_label, max_length=300)
+            if cleaned_main:
+                cleaned_main = re.sub(
+                    r"\bASEEMBLY\b", "ASSEMBLY", cleaned_main, flags=re.IGNORECASE
+                )
+                return ("MAIN", cleaned_main)
+
+    return None
+
+
 def parse_machine_excel(
     file_bytes: bytes,
     filename: str,
@@ -388,9 +591,13 @@ def parse_machine_excel(
     )
 
     result = ExcelParseResult(sheet_name=sheet_name)
+    current_mode: Literal["MAIN", "SUB"] = "MAIN"
     current_main_machine: Optional[str] = None
+    current_sub_category: Optional[str] = None
+    main_block_index = 0
     col_map: dict[int, str] = {}
     seen_main_machines: set[str] = set()
+    seen_sub_categories: set[str] = set()
 
     for list_idx, (excel_row_num, row_vals) in enumerate(raw_rows):
         non_empty_pairs: list[tuple[int, str]] = []
@@ -405,19 +612,23 @@ def parse_machine_excel(
 
         non_empty_texts = [text for _, text in non_empty_pairs]
 
-        # 2. Stop if footer / revision legend / signature block begins
-        if _is_footer_row(non_empty_texts):
+        # 2. Stop once footer / revision legend / signature block begins
+        if _is_hard_footer_row(non_empty_texts):
             break
 
-        # 3. Skip top document banner / metadata rows (MASTER LIST, Document No, Rev No, Rev Date)
+        # 3. Skip subtotal / load summary rows
+        if _is_skip_summary_row(non_empty_texts):
+            continue
+
+        # 4. Skip top document banner / metadata rows (MASTER LIST, Document No, Rev No, Rev Date)
         if _is_document_metadata_row(non_empty_texts):
             continue
 
-        # 4. Detect column header row (initial or repeated for a new section)
+        # 5. Detect column header row (initial or repeated under each section)
         detected_headers = _is_header_row(row_vals)
         if detected_headers:
             # Merge with existing col_map so columns omitted from a repeated section header
-            # (e.g., ApproxCostInr in ROBOT / UTILITIES / ASEEMBLY) remain mapped.
+            # (e.g., ApproxCostInr in ROBOT / UTILITIES / ASSEMBLY) remain mapped.
             for field_name in set(detected_headers.values()):
                 for existing_idx, existing_field in list(col_map.items()):
                     if existing_field == field_name:
@@ -425,80 +636,108 @@ def parse_machine_excel(
             col_map.update(detected_headers)
             continue
 
-        # 5. Detect hierarchical section header row (MainMachine)
+        # 6. Detect (Main) or (Auxiliary section header row
         distinct_texts = list(dict.fromkeys(non_empty_texts))
-        if len(distinct_texts) == 1:
-            candidate_label = distinct_texts[0]
-            has_letters = bool(re.search(r"[A-Za-z]", candidate_label))
-            next_row = _next_non_empty_row(raw_rows, list_idx)
-            followed_by_header = bool(next_row and _is_header_row(next_row))
-            is_merged_banner = excel_row_num in merged_rows
-            first_col_idx = non_empty_pairs[0][0]
-            machine_name_cols = {idx for idx, f in col_map.items() if f == "MachineName"}
+        next_row = _next_non_empty_row(raw_rows, list_idx)
+        followed_by_header = bool(next_row and _is_header_row(next_row))
 
-            if has_letters and (
-                is_merged_banner
-                or followed_by_header
-                or not col_map
-                or first_col_idx not in machine_name_cols
-            ):
-                section_name = clean_optional_str(candidate_label, max_length=150)
-                if section_name:
-                    current_main_machine = section_name
-                    if section_name not in seen_main_machines:
-                        seen_main_machines.add(section_name)
-                        result.detected_main_machines.append(section_name)
-                continue
+        section = _detect_section_header(
+            non_empty_pairs=non_empty_pairs,
+            distinct_texts=distinct_texts,
+            excel_row_num=excel_row_num,
+            merged_rows=merged_rows,
+            followed_by_header=followed_by_header,
+        )
+        if section is not None:
+            section_mode, section_label = section
+            if section_mode == "MAIN":
+                current_mode = "MAIN"
+                current_main_machine = section_label
+                current_sub_category = None
+                main_block_index += 1
+                if section_label not in seen_main_machines:
+                    seen_main_machines.add(section_label)
+                    result.detected_main_machines.append(section_label)
+            else:
+                current_mode = "SUB"
+                current_sub_category = section_label
+                if section_label not in seen_sub_categories:
+                    seen_sub_categories.add(section_label)
+                    result.detected_sub_categories.append(section_label)
+            continue
 
         # Skip any stray rows appearing before the first table header row
         if not col_map:
             continue
 
-        # 6. Extract machine data row using active column map
+        # 7. Extract machine / sub-machine data row using active column map
         field_values: dict[str, Any] = {}
         for col_idx, field_name in col_map.items():
             if col_idx < len(row_vals):
                 field_values[field_name] = row_vals[col_idx]
 
-        machine_name = clean_optional_str(field_values.get("MachineName"), max_length=200)
+        machine_name = clean_optional_str(field_values.get("MachineName"), max_length=400)
         sno = _parse_sno(field_values.get("Sno"))
-        category = clean_optional_str(field_values.get("Category"), max_length=100)
-        machine_sr_no = clean_optional_str(field_values.get("MachineSrNo"), max_length=100)
-        model = clean_optional_str(field_values.get("Model"), max_length=100)
-        make = clean_optional_str(field_values.get("Make"), max_length=100)
-        machine_type = clean_optional_str(field_values.get("Type"), max_length=100)
-        serial_no = clean_serial_no(field_values.get("SerialNo"))
-        max_connect = clean_optional_str(field_values.get("MaxConnect"), max_length=100)
+        category = (
+            clean_optional_str(field_values.get("Category"), max_length=200)
+            if current_mode == "MAIN"
+            else None
+        )
+        machine_sr_no = clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
+        model = clean_optional_str(field_values.get("Model"), max_length=200)
+        make = clean_optional_str(field_values.get("Make"), max_length=200)
+        machine_type = clean_optional_str(field_values.get("Type"), max_length=200)
+        serial_no = clean_serial_no(field_values.get("SerialNo"), max_length=200)
+        max_connect = clean_optional_str(field_values.get("MaxConnect"), max_length=200)
 
         year_of_manu, year_warn = _parse_year(field_values.get("YearOfManu"))
-        install_date, date_warn = _parse_install_date(field_values.get("InstalLDate"))
+        install_date, date_warn = _parse_install_date(field_values.get("InstallDate"))
         approx_cost, cost_warn = _parse_approx_cost(field_values.get("ApproxCostInr"))
 
+        effective_main_machine = current_main_machine or "GENERAL"
+
         if not machine_name:
-            # Report error if row has other machine data but is missing required MachineName
             has_other_data = any(
                 v is not None
-                for v in (sno, model, make, serial_no, machine_sr_no, install_date, max_connect)
+                for v in (
+                    sno,
+                    model,
+                    make,
+                    serial_no,
+                    machine_sr_no,
+                    install_date,
+                    max_connect,
+                )
             )
             if has_other_data:
                 result.errors.append(
                     RowParseIssue(
                         row_number=excel_row_num,
-                        main_machine=current_main_machine,
+                        row_type=current_mode,
+                        main_machine=effective_main_machine,
+                        sub_category=current_sub_category,
                         machine_name=None,
+                        machine_sr_no=machine_sr_no,
                         serial_no=serial_no,
                         reason="Missing required 'Machine Name' value.",
                     )
                 )
             continue
 
+        if current_mode == "MAIN" and effective_main_machine not in seen_main_machines:
+            seen_main_machines.add(effective_main_machine)
+            result.detected_main_machines.append(effective_main_machine)
+
         for warn_msg in (year_warn, date_warn, cost_warn):
             if warn_msg:
                 result.warnings.append(
                     RowParseIssue(
                         row_number=excel_row_num,
-                        main_machine=current_main_machine,
+                        row_type=current_mode,
+                        main_machine=effective_main_machine,
+                        sub_category=current_sub_category,
                         machine_name=machine_name,
+                        machine_sr_no=machine_sr_no,
                         serial_no=serial_no,
                         reason=warn_msg,
                     )
@@ -507,7 +746,10 @@ def parse_machine_excel(
         result.rows.append(
             ParsedMachineRow(
                 row_number=excel_row_num,
-                MainMachine=current_main_machine,
+                row_type=current_mode,
+                main_block_index=main_block_index,
+                MainMachine=effective_main_machine,
+                SubCategory=current_sub_category if current_mode == "SUB" else None,
                 Sno=sno,
                 MachineName=machine_name,
                 Category=category,
@@ -517,7 +759,7 @@ def parse_machine_excel(
                 Type=machine_type,
                 SerialNo=serial_no,
                 YearOfManu=year_of_manu,
-                InstalLDate=install_date,
+                InstallDate=install_date,
                 MaxConnect=max_connect,
                 ApproxCostInr=approx_cost,
             )

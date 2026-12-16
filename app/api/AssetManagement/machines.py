@@ -1,14 +1,17 @@
+import logging
 import math
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import func, or_
+from sqlalchemy import Integer, case, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.sql.expression import ColumnElement
 
 from app.core.database import get_db
 from app.core.security import require_permission
-from app.models.machine import MachineList
+from app.models.machine import MachineList, SubMachineList
 from app.models.user import User
 from app.schemas.machine import (
     ExcelUploadResponse,
@@ -21,10 +24,24 @@ from app.schemas.machine import (
     MachineListResponse,
     MachineMutationResponse,
     MachineOut,
+    MachinesByMainResponse,
     MachineSingleResponse,
     MachineUpdate,
+    MainMachineFilterResponse,
+    SubMachineBulkDeleteRequest,
+    SubMachineBulkDeleteResponse,
+    SubMachineCreate,
+    SubMachineDeleteResponse,
+    SubMachineListResponse,
+    SubMachineMutationResponse,
+    SubMachineNestedCreate,
+    SubMachineOut,
+    SubMachineSingleResponse,
+    SubMachineUpdate,
 )
 from app.utils.machine_excel_parser import parse_machine_excel
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/machines", tags=["Machine Master"])
 
@@ -33,7 +50,104 @@ _require_add_machines = require_permission("machines.add")
 _require_edit_machines = require_permission("machines.edit")
 
 
-def _serialize_machine(machine: MachineList) -> MachineOut:
+class TryCastInt(ColumnElement):
+    """Dialect-aware TRY_CAST(<expr> AS INT) for natural MachineSrNo ordering."""
+
+    type = Integer()
+    inherit_cache = True
+
+    def __init__(self, expr):
+        self.expr = expr
+
+
+@compiles(TryCastInt, "mssql")
+def _compile_try_cast_int_mssql(element, compiler, **kw):
+    return f"TRY_CAST({compiler.process(element.expr, **kw)} AS INT)"
+
+
+@compiles(TryCastInt)
+def _compile_try_cast_int_default(element, compiler, **kw):
+    expr_sql = compiler.process(element.expr, **kw)
+    return (
+        f"CASE WHEN TRIM(COALESCE({expr_sql}, '')) != '' "
+        f"AND TRIM(COALESCE({expr_sql}, '')) NOT GLOB '*[^0-9]*' "
+        f"THEN CAST(TRIM({expr_sql}) AS INTEGER) ELSE NULL END"
+    )
+
+
+def _machine_order_clauses():
+    sr_int = TryCastInt(MachineList.MachineSrNo)
+    return (
+        case((sr_int.is_(None), 1), else_=0).asc(),
+        sr_int.asc(),
+        case((MachineList.Sno.is_(None), 1), else_=0).asc(),
+        MachineList.Sno.asc(),
+        MachineList.MachineId.asc(),
+    )
+
+
+def _sub_machine_order_clauses():
+    sr_int = TryCastInt(SubMachineList.MachineSrNo)
+    return (
+        SubMachineList.SubCategory.asc(),
+        case((sr_int.is_(None), 1), else_=0).asc(),
+        sr_int.asc(),
+        case((SubMachineList.Sno.is_(None), 1), else_=0).asc(),
+        SubMachineList.Sno.asc(),
+        SubMachineList.SubMachineId.asc(),
+    )
+
+
+def _serialize_sub_machine(sub: SubMachineList) -> SubMachineOut:
+    return SubMachineOut(
+        SubMachineId=sub.SubMachineId,
+        MachineId=sub.MachineId,
+        SubCategory=sub.SubCategory,
+        Sno=sub.Sno,
+        MachineName=sub.MachineName,
+        MachineSrNo=sub.MachineSrNo,
+        Model=sub.Model,
+        Make=sub.Make,
+        Type=sub.Type,
+        SerialNo=sub.SerialNo,
+        YearOfManu=sub.YearOfManu,
+        InstallDate=sub.InstallDate,
+        MaxConnect=sub.MaxConnect,
+        ApproxCostInr=(
+            float(sub.ApproxCostInr) if sub.ApproxCostInr is not None else None
+        ),
+        CreatedAt=sub.CreatedAt,
+        UpdatedAt=sub.UpdatedAt,
+    )
+
+
+def _sort_sub_machines_in_memory(sub_machines: list[SubMachineList]) -> list[SubMachineList]:
+    def _sort_key(sub: SubMachineList):
+        sr_raw = (sub.MachineSrNo or "").strip()
+        if sr_raw.isdigit():
+            sr_tuple = (0, int(sr_raw))
+        else:
+            sr_tuple = (1, 0)
+        sno_tuple = (0, sub.Sno) if sub.Sno is not None else (1, 0)
+        return ((sub.SubCategory or "").lower(), sr_tuple, sno_tuple, sub.SubMachineId)
+
+    return sorted(sub_machines, key=_sort_key)
+
+
+def _serialize_machine(
+    machine: MachineList,
+    *,
+    include_sub_machines: bool = False,
+    sub_machine_count: Optional[int] = None,
+) -> MachineOut:
+    if include_sub_machines:
+        ordered_subs = _sort_sub_machines_in_memory(list(machine.sub_machines or []))
+        serialized_subs = [_serialize_sub_machine(s) for s in ordered_subs]
+        count = len(serialized_subs)
+    else:
+        serialized_subs = []
+        count = sub_machine_count if sub_machine_count is not None else 0
+
     return MachineOut(
         MachineId=machine.MachineId,
         MainMachine=machine.MainMachine,
@@ -46,7 +160,7 @@ def _serialize_machine(machine: MachineList) -> MachineOut:
         Type=machine.Type,
         SerialNo=machine.SerialNo,
         YearOfManu=machine.YearOfManu,
-        InstalLDate=machine.InstalLDate,
+        InstallDate=machine.InstallDate,
         MaxConnect=machine.MaxConnect,
         ApproxCostInr=(
             float(machine.ApproxCostInr)
@@ -55,13 +169,33 @@ def _serialize_machine(machine: MachineList) -> MachineOut:
         ),
         CreatedAt=machine.CreatedAt,
         UpdatedAt=machine.UpdatedAt,
+        sub_machine_count=count,
+        sub_machines=serialized_subs,
     )
 
 
-def _get_machine_or_404(db: Session, machine_id: int) -> MachineList:
-    machine = (
-        db.query(MachineList).filter(MachineList.MachineId == machine_id).first()
+def _get_sub_machine_counts(db: Session, machine_ids: list[int]) -> dict[int, int]:
+    if not machine_ids:
+        return {}
+    rows = (
+        db.query(SubMachineList.MachineId, func.count(SubMachineList.SubMachineId))
+        .filter(SubMachineList.MachineId.in_(machine_ids))
+        .group_by(SubMachineList.MachineId)
+        .all()
     )
+    return {row[0]: int(row[1]) for row in rows}
+
+
+def _get_machine_or_404(
+    db: Session,
+    machine_id: int,
+    *,
+    load_sub_machines: bool = False,
+) -> MachineList:
+    query = db.query(MachineList)
+    if load_sub_machines:
+        query = query.options(selectinload(MachineList.sub_machines))
+    machine = query.filter(MachineList.MachineId == machine_id).first()
     if machine is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -70,7 +204,21 @@ def _get_machine_or_404(db: Session, machine_id: int) -> MachineList:
     return machine
 
 
-def _check_serial_unique(
+def _get_sub_machine_or_404(db: Session, sub_machine_id: int) -> SubMachineList:
+    sub = (
+        db.query(SubMachineList)
+        .filter(SubMachineList.SubMachineId == sub_machine_id)
+        .first()
+    )
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Sub-machine with ID {sub_machine_id} not found.",
+        )
+    return sub
+
+
+def _check_machine_serial_unique(
     db: Session,
     serial_no: Optional[str],
     exclude_machine_id: Optional[int] = None,
@@ -89,6 +237,38 @@ def _check_serial_unique(
         )
 
 
+def _register_sr_no(mapping: dict[str, int], sr_no: Optional[str], machine_id: int) -> None:
+    if not sr_no:
+        return
+    cleaned = sr_no.strip().lower()
+    if not cleaned:
+        return
+    mapping[cleaned] = machine_id
+    if cleaned.isdigit():
+        norm_num = str(int(cleaned))
+        mapping.setdefault(norm_num, machine_id)
+
+
+def _lookup_sr_no(mapping: dict[str, int], sr_no: Optional[str]) -> Optional[int]:
+    if not sr_no:
+        return None
+    cleaned = sr_no.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in mapping:
+        return mapping[cleaned]
+    if cleaned.isdigit():
+        norm_num = str(int(cleaned))
+        if norm_num in mapping:
+            return mapping[norm_num]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 1. Excel Upload API (Two-Table Transactional Import)
+# ---------------------------------------------------------------------------
+
+
 @router.post(
     "/upload-excel",
     response_model=ExcelUploadResponse,
@@ -97,11 +277,12 @@ def _check_serial_unique(
 async def upload_machines_excel(
     file: UploadFile = File(...),
     sheet_name: Optional[str] = Query(default=None),
-    duplicate_mode: Literal["skip", "nullify_duplicate_serial"] = Query(
+    duplicate_mode: Literal["skip", "nullify_duplicate_serial", "allow"] = Query(
         default="skip",
         description=(
-            "'skip' skips rows whose non-empty SerialNo duplicates an existing record or earlier row; "
-            "'nullify_duplicate_serial' inserts the row with SerialNo set to NULL and logs a warning."
+            "'skip' skips rows whose non-empty SerialNo duplicates an existing record or earlier row in the same table; "
+            "'nullify_duplicate_serial' inserts the row with SerialNo set to NULL and logs a warning; "
+            "'allow' inserts duplicate SerialNo values as-is."
         ),
     ),
     db: Session = Depends(get_db),
@@ -144,19 +325,47 @@ async def upload_machines_excel(
             detail="No machine rows were detected in the uploaded Excel sheet.",
         )
 
-    existing_serial_rows = (
-        db.query(MachineList.SerialNo)
-        .filter(MachineList.SerialNo.isnot(None), MachineList.SerialNo != "")
+    # Pre-load existing serials and (MainMachine, MachineSrNo) lookups for duplicate & FK handling
+    existing_main_rows = db.query(
+        MachineList.MachineId,
+        MachineList.MainMachine,
+        MachineList.MachineSrNo,
+        MachineList.SerialNo,
+    ).all()
+
+    existing_main_serials: dict[str, int] = {}
+    existing_db_sr_by_main: dict[str, dict[str, int]] = {}
+    for mid, main_name, sr_no, serial_no in existing_main_rows:
+        if serial_no and serial_no.strip():
+            existing_main_serials[serial_no.strip().lower()] = mid
+        if main_name and sr_no and sr_no.strip():
+            _register_sr_no(
+                existing_db_sr_by_main.setdefault(main_name.strip().lower(), {}),
+                sr_no,
+                mid,
+            )
+
+    existing_sub_serial_rows = (
+        db.query(SubMachineList.SerialNo)
+        .filter(SubMachineList.SerialNo.isnot(None), SubMachineList.SerialNo != "")
         .all()
     )
-    existing_serials = {row[0].strip().lower() for row in existing_serial_rows if row[0]}
-    seen_file_serials: set[str] = set()
+    existing_sub_serials = {
+        row[0].strip().lower() for row in existing_sub_serial_rows if row[0]
+    }
+
+    seen_main_serials: dict[str, int] = {}
+    seen_sub_serials: set[str] = set()
+    block_sr_maps: dict[int, dict[str, int]] = {}
 
     warnings = [
         ExcelUploadRowIssue(
             row_number=w.row_number,
+            row_type=w.row_type,
             main_machine=w.main_machine,
+            sub_category=w.sub_category,
             machine_name=w.machine_name,
+            machine_sr_no=w.machine_sr_no,
             serial_no=w.serial_no,
             reason=w.reason,
         )
@@ -165,114 +374,247 @@ async def upload_machines_excel(
     errors = [
         ExcelUploadRowIssue(
             row_number=e.row_number,
+            row_type=e.row_type,
             main_machine=e.main_machine,
+            sub_category=e.sub_category,
             machine_name=e.machine_name,
+            machine_sr_no=e.machine_sr_no,
             serial_no=e.serial_no,
             reason=e.reason,
         )
         for e in parsed.errors
     ]
 
-    records_to_insert: list[MachineList] = []
-    skipped_count = len(errors)
+    inserted_main_count = 0
+    inserted_sub_count = 0
+    skipped_main_count = sum(1 for e in parsed.errors if e.row_type == "MAIN")
+    skipped_sub_count = sum(1 for e in parsed.errors if e.row_type == "SUB")
 
-    for row in parsed.rows:
-        serial_value = row.SerialNo
-        if serial_value:
-            serial_key = serial_value.lower()
-            in_db = serial_key in existing_serials
-            in_file = serial_key in seen_file_serials
+    try:
+        for row in parsed.rows:
+            if row.row_type == "MAIN":
+                block_map = block_sr_maps.setdefault(row.main_block_index, {})
+                serial_value = row.SerialNo
 
-            if in_db or in_file:
-                dup_source = (
-                    "already exists in dbo.MachineList"
-                    if in_db
-                    else "appeared earlier in this uploaded file"
+                if serial_value and duplicate_mode != "allow":
+                    serial_key = serial_value.lower()
+                    in_db_id = existing_main_serials.get(serial_key)
+                    in_file_id = seen_main_serials.get(serial_key)
+
+                    if in_db_id is not None or in_file_id is not None:
+                        dup_source = (
+                            "already exists in dbo.MachineList"
+                            if in_db_id is not None
+                            else "appeared earlier in this uploaded file"
+                        )
+                        if duplicate_mode == "skip":
+                            skipped_main_count += 1
+                            existing_mid = in_db_id if in_db_id is not None else in_file_id
+                            if existing_mid is not None:
+                                _register_sr_no(block_map, row.MachineSrNo, existing_mid)
+                            warnings.append(
+                                ExcelUploadRowIssue(
+                                    row_number=row.row_number,
+                                    row_type="MAIN",
+                                    main_machine=row.MainMachine,
+                                    machine_name=row.MachineName,
+                                    machine_sr_no=row.MachineSrNo,
+                                    serial_no=serial_value,
+                                    reason=(
+                                        f"Skipped duplicate SerialNo '{serial_value}' ({dup_source})."
+                                    ),
+                                )
+                            )
+                            continue
+                        else:
+                            warnings.append(
+                                ExcelUploadRowIssue(
+                                    row_number=row.row_number,
+                                    row_type="MAIN",
+                                    main_machine=row.MainMachine,
+                                    machine_name=row.MachineName,
+                                    machine_sr_no=row.MachineSrNo,
+                                    serial_no=serial_value,
+                                    reason=(
+                                        f"Duplicate SerialNo '{serial_value}' ({dup_source}); "
+                                        "inserted with SerialNo=NULL."
+                                    ),
+                                )
+                            )
+                            serial_value = None
+
+                machine = MachineList(
+                    MainMachine=row.MainMachine,
+                    Sno=row.Sno,
+                    MachineName=row.MachineName,
+                    Category=row.Category,
+                    MachineSrNo=row.MachineSrNo,
+                    Model=row.Model,
+                    Make=row.Make,
+                    Type=row.Type,
+                    SerialNo=serial_value,
+                    YearOfManu=row.YearOfManu,
+                    InstallDate=row.InstallDate,
+                    MaxConnect=row.MaxConnect,
+                    ApproxCostInr=row.ApproxCostInr,
                 )
-                if duplicate_mode == "skip":
-                    skipped_count += 1
+                db.add(machine)
+                db.flush()  # Populate identity MachineId inside the active transaction
+
+                inserted_main_count += 1
+                if serial_value:
+                    seen_main_serials[serial_value.lower()] = machine.MachineId
+                _register_sr_no(block_map, row.MachineSrNo, machine.MachineId)
+
+            else:
+                # SUB (Auxiliary) row -> resolve parent MachineId via MachineSrNo
+                block_map = block_sr_maps.get(row.main_block_index, {})
+                parent_machine_id = _lookup_sr_no(block_map, row.MachineSrNo)
+
+                if parent_machine_id is None and row.MainMachine:
+                    db_main_map = existing_db_sr_by_main.get(
+                        row.MainMachine.strip().lower(), {}
+                    )
+                    parent_machine_id = _lookup_sr_no(db_main_map, row.MachineSrNo)
+
+                if parent_machine_id is None:
+                    skipped_sub_count += 1
+                    reason = (
+                        f"Skipped auxiliary row: no parent machine found matching "
+                        f"MachineSrNo='{row.MachineSrNo}' under '{row.MainMachine}'."
+                        if row.MachineSrNo
+                        else f"Skipped auxiliary row: missing MachineSrNo to link under '{row.MainMachine}'."
+                    )
+                    logger.warning("Excel row %s: %s", row.row_number, reason)
                     warnings.append(
                         ExcelUploadRowIssue(
                             row_number=row.row_number,
+                            row_type="SUB",
                             main_machine=row.MainMachine,
+                            sub_category=row.SubCategory,
                             machine_name=row.MachineName,
-                            serial_no=serial_value,
-                            reason=f"Skipped duplicate SerialNo '{serial_value}' ({dup_source}).",
+                            machine_sr_no=row.MachineSrNo,
+                            serial_no=row.SerialNo,
+                            reason=reason,
                         )
                     )
                     continue
-                else:
-                    warnings.append(
-                        ExcelUploadRowIssue(
-                            row_number=row.row_number,
-                            main_machine=row.MainMachine,
-                            machine_name=row.MachineName,
-                            serial_no=serial_value,
-                            reason=(
-                                f"Duplicate SerialNo '{serial_value}' ({dup_source}); "
-                                "inserted with SerialNo=NULL."
-                            ),
-                        )
-                    )
-                    serial_value = None
-            else:
-                seen_file_serials.add(serial_key)
 
-        records_to_insert.append(
-            MachineList(
-                MainMachine=row.MainMachine,
-                Sno=row.Sno,
-                MachineName=row.MachineName,
-                Category=row.Category,
-                MachineSrNo=row.MachineSrNo,
-                Model=row.Model,
-                Make=row.Make,
-                Type=row.Type,
-                SerialNo=serial_value,
-                YearOfManu=row.YearOfManu,
-                InstalLDate=row.InstalLDate,
-                MaxConnect=row.MaxConnect,
-                ApproxCostInr=row.ApproxCostInr,
-            )
+                serial_value = row.SerialNo
+                if serial_value and duplicate_mode != "allow":
+                    serial_key = serial_value.lower()
+                    in_db = serial_key in existing_sub_serials
+                    in_file = serial_key in seen_sub_serials
+
+                    if in_db or in_file:
+                        dup_source = (
+                            "already exists in dbo.SubMachineList"
+                            if in_db
+                            else "appeared earlier in this uploaded file"
+                        )
+                        if duplicate_mode == "skip":
+                            skipped_sub_count += 1
+                            warnings.append(
+                                ExcelUploadRowIssue(
+                                    row_number=row.row_number,
+                                    row_type="SUB",
+                                    main_machine=row.MainMachine,
+                                    sub_category=row.SubCategory,
+                                    machine_name=row.MachineName,
+                                    machine_sr_no=row.MachineSrNo,
+                                    serial_no=serial_value,
+                                    reason=(
+                                        f"Skipped duplicate sub-machine SerialNo '{serial_value}' ({dup_source})."
+                                    ),
+                                )
+                            )
+                            continue
+                        else:
+                            warnings.append(
+                                ExcelUploadRowIssue(
+                                    row_number=row.row_number,
+                                    row_type="SUB",
+                                    main_machine=row.MainMachine,
+                                    sub_category=row.SubCategory,
+                                    machine_name=row.MachineName,
+                                    machine_sr_no=row.MachineSrNo,
+                                    serial_no=serial_value,
+                                    reason=(
+                                        f"Duplicate sub-machine SerialNo '{serial_value}' ({dup_source}); "
+                                        "inserted with SerialNo=NULL."
+                                    ),
+                                )
+                            )
+                            serial_value = None
+
+                sub_machine = SubMachineList(
+                    MachineId=parent_machine_id,
+                    SubCategory=row.SubCategory or "AUXILIARY",
+                    Sno=row.Sno,
+                    MachineName=row.MachineName,
+                    MachineSrNo=row.MachineSrNo,
+                    Model=row.Model,
+                    Make=row.Make,
+                    Type=row.Type,
+                    SerialNo=serial_value,
+                    YearOfManu=row.YearOfManu,
+                    InstallDate=row.InstallDate,
+                    MaxConnect=row.MaxConnect,
+                    ApproxCostInr=row.ApproxCostInr,
+                )
+                db.add(sub_machine)
+                inserted_sub_count += 1
+                if serial_value:
+                    seen_sub_serials.add(serial_value.lower())
+
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Excel import rolled back due to a database uniqueness or constraint conflict "
+                f"({exc.orig})."
+            ),
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Excel import rolled back due to a database error: {exc}",
         )
 
-    if records_to_insert:
-        try:
-            db.add_all(records_to_insert)
-            db.commit()
-        except IntegrityError as exc:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "Excel import rolled back due to a database uniqueness or constraint conflict "
-                    f"({exc.orig})."
-                ),
-            )
-        except Exception as exc:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Excel import rolled back due to a database error: {exc}",
-            )
-
-    total_parsed = len(parsed.rows) + len(errors)
-    inserted_count = len(records_to_insert)
+    total_parsed = len(parsed.rows) + len(parsed.errors)
+    inserted_count = inserted_main_count + inserted_sub_count
+    skipped_count = skipped_main_count + skipped_sub_count + sum(
+        1 for e in parsed.errors if e.row_type not in {"MAIN", "SUB"}
+    )
 
     return ExcelUploadResponse(
         success=True,
         message=(
             f"Processed {total_parsed} row(s) from sheet '{parsed.sheet_name}': "
-            f"{inserted_count} inserted, {skipped_count} skipped."
+            f"{inserted_main_count} main machine(s) and {inserted_sub_count} sub-machine(s) inserted, "
+            f"{skipped_count} skipped."
         ),
         sheet_name=parsed.sheet_name,
         total_rows_parsed=total_parsed,
         inserted_count=inserted_count,
+        inserted_main_count=inserted_main_count,
+        inserted_sub_count=inserted_sub_count,
         skipped_count=skipped_count,
+        skipped_main_count=skipped_main_count,
+        skipped_sub_count=skipped_sub_count,
         detected_main_machines=parsed.detected_main_machines,
+        detected_sub_categories=parsed.detected_sub_categories,
         warnings=warnings,
         errors=errors,
     )
+
+
+# ---------------------------------------------------------------------------
+# 2. Bulk Delete Main Machines
+# ---------------------------------------------------------------------------
 
 
 @router.post(
@@ -297,6 +639,9 @@ def bulk_delete_machines(
 
     if found_ids:
         try:
+            db.query(SubMachineList).filter(
+                SubMachineList.MachineId.in_(found_ids)
+            ).delete(synchronize_session=False)
             db.query(MachineList).filter(MachineList.MachineId.in_(found_ids)).delete(
                 synchronize_session=False
             )
@@ -317,6 +662,372 @@ def bulk_delete_machines(
     )
 
 
+# ---------------------------------------------------------------------------
+# 3. Cascading Filter APIs (Filter 1, Filter 2, Filter 3)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/main-machines",
+    response_model=MainMachineFilterResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_distinct_main_machines(
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> MainMachineFilterResponse:
+    """Filter 1 API: Distinct MainMachine categories from dbo.MachineList."""
+    rows = (
+        db.query(MachineList.MainMachine)
+        .filter(MachineList.MainMachine.isnot(None), MachineList.MainMachine != "")
+        .distinct()
+        .order_by(MachineList.MainMachine.asc())
+        .all()
+    )
+    main_machines = [r[0] for r in rows]
+    return MainMachineFilterResponse(
+        success=True,
+        total=len(main_machines),
+        main_machines=main_machines,
+    )
+
+
+@router.get(
+    "/by-main-machine",
+    response_model=MachinesByMainResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_machines_by_main_machine(
+    main_machine: Optional[str] = Query(default=None),
+    mainMachine: Optional[str] = Query(default=None),
+    include_sub_machines: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> MachinesByMainResponse:
+    """
+    Filter 2 API: Machines from dbo.MachineList filtered by MainMachine,
+    ordered by TRY_CAST(MachineSrNo AS INT), Sno.
+    """
+    effective_main = (main_machine or mainMachine or "").strip()
+    query = db.query(MachineList)
+    if include_sub_machines:
+        query = query.options(selectinload(MachineList.sub_machines))
+
+    applied_filter: Optional[str] = None
+    if effective_main and effective_main.lower() != "all":
+        applied_filter = effective_main
+        query = query.filter(
+            func.lower(MachineList.MainMachine) == effective_main.lower()
+        )
+
+    rows = query.order_by(*_machine_order_clauses()).all()
+
+    counts = (
+        {}
+        if include_sub_machines
+        else _get_sub_machine_counts(db, [m.MachineId for m in rows])
+    )
+
+    return MachinesByMainResponse(
+        success=True,
+        main_machine=applied_filter,
+        total=len(rows),
+        machines=[
+            _serialize_machine(
+                m,
+                include_sub_machines=include_sub_machines,
+                sub_machine_count=counts.get(m.MachineId, 0),
+            )
+            for m in rows
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Sub-Machine APIs (Filter 3 + CRUD)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/sub-machines/bulk-delete",
+    response_model=SubMachineBulkDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def bulk_delete_sub_machines(
+    payload: SubMachineBulkDeleteRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_edit_machines),
+) -> SubMachineBulkDeleteResponse:
+    unique_ids = list(dict.fromkeys(payload.sub_machine_ids))
+    existing_rows = (
+        db.query(SubMachineList.SubMachineId)
+        .filter(SubMachineList.SubMachineId.in_(unique_ids))
+        .all()
+    )
+    existing_ids = {row[0] for row in existing_rows}
+    found_ids = [sid for sid in unique_ids if sid in existing_ids]
+    not_found_ids = [sid for sid in unique_ids if sid not in existing_ids]
+
+    if found_ids:
+        try:
+            db.query(SubMachineList).filter(
+                SubMachineList.SubMachineId.in_(found_ids)
+            ).delete(synchronize_session=False)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="One or more selected sub-machines cannot be deleted because they are referenced by other records.",
+            )
+
+    return SubMachineBulkDeleteResponse(
+        success=True,
+        message=f"Deleted {len(found_ids)} sub-machine(s) successfully.",
+        deleted_count=len(found_ids),
+        deleted_ids=found_ids,
+        not_found_ids=not_found_ids,
+    )
+
+
+def _query_sub_machines(
+    db: Session,
+    *,
+    machine_id: Optional[int] = None,
+    sub_category: Optional[str] = None,
+    search: Optional[str] = None,
+) -> SubMachineListResponse:
+    base_query = db.query(SubMachineList)
+    if machine_id is not None:
+        base_query = base_query.filter(SubMachineList.MachineId == machine_id)
+
+    distinct_sub_cats_query = (
+        db.query(SubMachineList.SubCategory)
+        .filter(
+            SubMachineList.SubCategory.isnot(None),
+            SubMachineList.SubCategory != "",
+        )
+    )
+    if machine_id is not None:
+        distinct_sub_cats_query = distinct_sub_cats_query.filter(
+            SubMachineList.MachineId == machine_id
+        )
+    sub_categories = [
+        r[0]
+        for r in distinct_sub_cats_query.distinct()
+        .order_by(SubMachineList.SubCategory.asc())
+        .all()
+    ]
+
+    query = base_query
+    if sub_category and sub_category.strip() and sub_category.strip().lower() != "all":
+        query = query.filter(
+            func.lower(SubMachineList.SubCategory) == sub_category.strip().lower()
+        )
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                SubMachineList.MachineName.ilike(pattern),
+                SubMachineList.SubCategory.ilike(pattern),
+                SubMachineList.Model.ilike(pattern),
+                SubMachineList.Make.ilike(pattern),
+                SubMachineList.SerialNo.ilike(pattern),
+                SubMachineList.MachineSrNo.ilike(pattern),
+            )
+        )
+
+    rows = query.order_by(*_sub_machine_order_clauses()).all()
+    return SubMachineListResponse(
+        success=True,
+        total=len(rows),
+        machine_id=machine_id,
+        sub_categories=sub_categories,
+        sub_machines=[_serialize_sub_machine(s) for s in rows],
+    )
+
+
+@router.get(
+    "/sub-machines",
+    response_model=SubMachineListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_sub_machines(
+    machine_id: Optional[int] = Query(default=None, ge=1),
+    machineId: Optional[int] = Query(default=None, ge=1),
+    sub_category: Optional[str] = Query(default=None),
+    subCategory: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> SubMachineListResponse:
+    """Filter 3 API: Sub-machines from dbo.SubMachineList filtered by MachineId and optional SubCategory."""
+    effective_machine_id = machine_id if machine_id is not None else machineId
+    effective_sub_cat = sub_category if sub_category is not None else subCategory
+    return _query_sub_machines(
+        db,
+        machine_id=effective_machine_id,
+        sub_category=effective_sub_cat,
+        search=search,
+    )
+
+
+@router.post(
+    "/sub-machines",
+    response_model=SubMachineMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_sub_machine(
+    payload: SubMachineCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_add_machines),
+) -> SubMachineMutationResponse:
+    _get_machine_or_404(db, payload.MachineId)
+
+    sub_machine = SubMachineList(
+        MachineId=payload.MachineId,
+        SubCategory=payload.SubCategory,
+        Sno=payload.Sno,
+        MachineName=payload.MachineName,
+        MachineSrNo=payload.MachineSrNo,
+        Model=payload.Model,
+        Make=payload.Make,
+        Type=payload.Type,
+        SerialNo=payload.SerialNo,
+        YearOfManu=payload.YearOfManu,
+        InstallDate=payload.InstallDate,
+        MaxConnect=payload.MaxConnect,
+        ApproxCostInr=payload.ApproxCostInr,
+    )
+    db.add(sub_machine)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sub-machine could not be created due to a database constraint violation.",
+        )
+
+    db.refresh(sub_machine)
+    return SubMachineMutationResponse(
+        success=True,
+        message=f"Sub-machine '{sub_machine.MachineName}' created successfully.",
+        sub_machine=_serialize_sub_machine(sub_machine),
+    )
+
+
+@router.get(
+    "/sub-machines/{sub_machine_id}",
+    response_model=SubMachineSingleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_sub_machine(
+    sub_machine_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> SubMachineSingleResponse:
+    sub_machine = _get_sub_machine_or_404(db, sub_machine_id)
+    return SubMachineSingleResponse(
+        success=True,
+        sub_machine=_serialize_sub_machine(sub_machine),
+    )
+
+
+@router.put(
+    "/sub-machines/{sub_machine_id}",
+    response_model=SubMachineMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_sub_machine(
+    sub_machine_id: int,
+    payload: SubMachineUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_edit_machines),
+) -> SubMachineMutationResponse:
+    sub_machine = _get_sub_machine_or_404(db, sub_machine_id)
+    fields_set = payload.model_fields_set
+
+    if "MachineId" in fields_set and payload.MachineId is not None:
+        _get_machine_or_404(db, payload.MachineId)
+        sub_machine.MachineId = payload.MachineId
+
+    updatable_fields = (
+        "SubCategory",
+        "Sno",
+        "MachineName",
+        "MachineSrNo",
+        "Model",
+        "Make",
+        "Type",
+        "SerialNo",
+        "YearOfManu",
+        "InstallDate",
+        "MaxConnect",
+        "ApproxCostInr",
+    )
+    for field_name in updatable_fields:
+        if field_name in fields_set:
+            value = getattr(payload, field_name)
+            if field_name in {"SubCategory", "MachineName"} and value is None:
+                continue
+            setattr(sub_machine, field_name, value)
+
+    sub_machine.UpdatedAt = func.sysdatetime()
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Update conflicts with a database constraint.",
+        )
+
+    db.refresh(sub_machine)
+    return SubMachineMutationResponse(
+        success=True,
+        message=f"Sub-machine '{sub_machine.MachineName}' updated successfully.",
+        sub_machine=_serialize_sub_machine(sub_machine),
+    )
+
+
+@router.delete(
+    "/sub-machines/{sub_machine_id}",
+    response_model=SubMachineDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def delete_sub_machine(
+    sub_machine_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_edit_machines),
+) -> SubMachineDeleteResponse:
+    sub_machine = _get_sub_machine_or_404(db, sub_machine_id)
+    name = sub_machine.MachineName
+
+    try:
+        db.delete(sub_machine)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot delete sub-machine '{name}' because it is referenced by other records.",
+        )
+
+    return SubMachineDeleteResponse(
+        success=True,
+        message=f"Sub-machine '{name}' deleted successfully.",
+        deletedSubMachineId=sub_machine_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Main Machine CRUD & Nested Sub-Machine Endpoints
+# ---------------------------------------------------------------------------
+
+
 @router.get("", response_model=MachineListResponse, status_code=status.HTTP_200_OK)
 @router.get(
     "/",
@@ -331,12 +1042,15 @@ def get_machines(
     equipmentType: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
     make: Optional[str] = Query(default=None),
+    include_sub_machines: bool = Query(default=True),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=500),
     db: Session = Depends(get_db),
     _: User = Depends(_require_view_machines),
 ) -> MachineListResponse:
     query = db.query(MachineList)
+    if include_sub_machines:
+        query = query.options(selectinload(MachineList.sub_machines))
 
     if search and search.strip():
         pattern = f"%{search.strip()}%"
@@ -352,9 +1066,15 @@ def get_machines(
         )
 
     effective_main_machine = main_machine or mainMachine or equipmentType
-    if effective_main_machine and effective_main_machine.strip() and effective_main_machine.strip().lower() != "all":
+    has_main_filter = bool(
+        effective_main_machine
+        and effective_main_machine.strip()
+        and effective_main_machine.strip().lower() != "all"
+    )
+    if has_main_filter and effective_main_machine is not None:
         query = query.filter(
-            func.lower(MachineList.MainMachine) == effective_main_machine.strip().lower()
+            func.lower(MachineList.MainMachine)
+            == effective_main_machine.strip().lower()
         )
 
     if category and category.strip() and category.strip().lower() != "all":
@@ -369,11 +1089,17 @@ def get_machines(
     total_pages = math.ceil(total / page_size) if total > 0 else 1
     offset = (page - 1) * page_size
 
-    rows = (
-        query.order_by(MachineList.MachineId.asc())
-        .offset(offset)
-        .limit(page_size)
-        .all()
+    order_clauses = (
+        _machine_order_clauses()
+        if has_main_filter
+        else (MachineList.MainMachine.asc(), *_machine_order_clauses())
+    )
+    rows = query.order_by(*order_clauses).offset(offset).limit(page_size).all()
+
+    counts = (
+        {}
+        if include_sub_machines
+        else _get_sub_machine_counts(db, [m.MachineId for m in rows])
     )
 
     distinct_main = [
@@ -400,6 +1126,17 @@ def get_machines(
         .order_by(MachineList.Make.asc())
         .all()
     ]
+    distinct_sub_categories = [
+        r[0]
+        for r in db.query(SubMachineList.SubCategory)
+        .filter(
+            SubMachineList.SubCategory.isnot(None),
+            SubMachineList.SubCategory != "",
+        )
+        .distinct()
+        .order_by(SubMachineList.SubCategory.asc())
+        .all()
+    ]
 
     return MachineListResponse(
         success=True,
@@ -407,11 +1144,19 @@ def get_machines(
         page=page,
         page_size=page_size,
         total_pages=total_pages,
-        machines=[_serialize_machine(m) for m in rows],
+        machines=[
+            _serialize_machine(
+                m,
+                include_sub_machines=include_sub_machines,
+                sub_machine_count=counts.get(m.MachineId, 0),
+            )
+            for m in rows
+        ],
         filters=MachineFilterOptions(
             main_machines=distinct_main,
             categories=distinct_categories,
             makes=distinct_makes,
+            sub_categories=distinct_sub_categories,
         ),
     )
 
@@ -432,7 +1177,7 @@ def create_machine(
     db: Session = Depends(get_db),
     _: User = Depends(_require_add_machines),
 ) -> MachineMutationResponse:
-    _check_serial_unique(db, payload.SerialNo)
+    _check_machine_serial_unique(db, payload.SerialNo)
 
     machine = MachineList(
         MainMachine=payload.MainMachine,
@@ -445,7 +1190,7 @@ def create_machine(
         Type=payload.Type,
         SerialNo=payload.SerialNo,
         YearOfManu=payload.YearOfManu,
-        InstalLDate=payload.InstalLDate,
+        InstallDate=payload.InstallDate,
         MaxConnect=payload.MaxConnect,
         ApproxCostInr=payload.ApproxCostInr,
     )
@@ -464,7 +1209,77 @@ def create_machine(
     return MachineMutationResponse(
         success=True,
         message=f"Machine '{machine.MachineName}' created successfully.",
-        machine=_serialize_machine(machine),
+        machine=_serialize_machine(machine, include_sub_machines=True),
+    )
+
+
+@router.get(
+    "/{machine_id}/sub-machines",
+    response_model=SubMachineListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_machine_sub_machines(
+    machine_id: int,
+    sub_category: Optional[str] = Query(default=None),
+    subCategory: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> SubMachineListResponse:
+    """Filter 3 API (nested route): Sub-machines for a specific MachineId with optional SubCategory."""
+    _get_machine_or_404(db, machine_id)
+    effective_sub_cat = sub_category if sub_category is not None else subCategory
+    return _query_sub_machines(
+        db,
+        machine_id=machine_id,
+        sub_category=effective_sub_cat,
+        search=search,
+    )
+
+
+@router.post(
+    "/{machine_id}/sub-machines",
+    response_model=SubMachineMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_machine_sub_machine(
+    machine_id: int,
+    payload: SubMachineNestedCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_add_machines),
+) -> SubMachineMutationResponse:
+    parent = _get_machine_or_404(db, machine_id)
+
+    sub_machine = SubMachineList(
+        MachineId=parent.MachineId,
+        SubCategory=payload.SubCategory,
+        Sno=payload.Sno,
+        MachineName=payload.MachineName,
+        MachineSrNo=payload.MachineSrNo if payload.MachineSrNo is not None else parent.MachineSrNo,
+        Model=payload.Model,
+        Make=payload.Make,
+        Type=payload.Type,
+        SerialNo=payload.SerialNo,
+        YearOfManu=payload.YearOfManu,
+        InstallDate=payload.InstallDate,
+        MaxConnect=payload.MaxConnect,
+        ApproxCostInr=payload.ApproxCostInr,
+    )
+    db.add(sub_machine)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sub-machine could not be created due to a database constraint violation.",
+        )
+
+    db.refresh(sub_machine)
+    return SubMachineMutationResponse(
+        success=True,
+        message=f"Sub-machine '{sub_machine.MachineName}' created successfully.",
+        sub_machine=_serialize_sub_machine(sub_machine),
     )
 
 
@@ -478,10 +1293,10 @@ def get_machine(
     db: Session = Depends(get_db),
     _: User = Depends(_require_view_machines),
 ) -> MachineSingleResponse:
-    machine = _get_machine_or_404(db, machine_id)
+    machine = _get_machine_or_404(db, machine_id, load_sub_machines=True)
     return MachineSingleResponse(
         success=True,
-        machine=_serialize_machine(machine),
+        machine=_serialize_machine(machine, include_sub_machines=True),
     )
 
 
@@ -496,11 +1311,11 @@ def update_machine(
     db: Session = Depends(get_db),
     _: User = Depends(_require_edit_machines),
 ) -> MachineMutationResponse:
-    machine = _get_machine_or_404(db, machine_id)
+    machine = _get_machine_or_404(db, machine_id, load_sub_machines=True)
     fields_set = payload.model_fields_set
 
     if "SerialNo" in fields_set:
-        _check_serial_unique(db, payload.SerialNo, exclude_machine_id=machine_id)
+        _check_machine_serial_unique(db, payload.SerialNo, exclude_machine_id=machine_id)
         machine.SerialNo = payload.SerialNo
 
     updatable_fields = (
@@ -513,14 +1328,14 @@ def update_machine(
         "Make",
         "Type",
         "YearOfManu",
-        "InstalLDate",
+        "InstallDate",
         "MaxConnect",
         "ApproxCostInr",
     )
     for field_name in updatable_fields:
         if field_name in fields_set:
             value = getattr(payload, field_name)
-            if field_name == "MachineName" and value is None:
+            if field_name in {"MainMachine", "MachineName"} and value is None:
                 continue
             setattr(machine, field_name, value)
 
@@ -539,7 +1354,7 @@ def update_machine(
     return MachineMutationResponse(
         success=True,
         message=f"Machine '{machine.MachineName}' updated successfully.",
-        machine=_serialize_machine(machine),
+        machine=_serialize_machine(machine, include_sub_machines=True),
     )
 
 

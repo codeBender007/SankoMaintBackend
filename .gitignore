@@ -1,3 +1,7 @@
 
 .env
 myenv
+__pycache__/
+*.py[cod]
+myenv/
+.env
