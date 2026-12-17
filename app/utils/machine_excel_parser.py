@@ -7,13 +7,30 @@ import re
 from typing import Any, Literal, Optional
 
 import openpyxl
-import xlrd
+try:
+    import xlrd
+except ImportError:
+    xlrd = None
 
-from app.schemas.machine import (
-    clean_machine_sr_no,
-    clean_optional_str,
-    clean_serial_no,
-)
+# Self-contained cleaners; no dependency on the application's Pydantic schema.
+def clean_optional_str(value, max_length=None):
+    if value is None:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).strip()
+    if not text or text.lower() in _EMPTY_VALUE_TOKENS:
+        return None
+    if max_length is not None and len(text) > max_length:
+        raise ValueError(f"Value exceeds maximum length {max_length}: {text!r}")
+    return text
+
+clean_nullable_field = clean_optional_str
+clean_machine_sr_no = clean_optional_str
+clean_serial_no = clean_optional_str
+
 
 _HEADER_ALIASES: dict[str, set[str]] = {
     "Sno": {"sno", "sr", "srno", "no", "itemno"},
@@ -45,6 +62,7 @@ _HEADER_ALIASES: dict[str, set[str]] = {
         "yearofmanufacture",
         "yearofmanufacturing",
         "yearofmfg",
+        "yearofmfgdate",
         "mfgyear",
         "mfgdate",
         "year",
@@ -122,7 +140,35 @@ _AUX_SECTION_RE = re.compile(r"\(+\s*auxiliary\b", re.IGNORECASE)
 _MAIN_CLEAN_RE = re.compile(r"\s*(?:\(\s*)+main\b.*$", re.IGNORECASE)
 _AUX_CLEAN_RE = re.compile(r"\s*(?:\(\s*)+auxiliary\b.*$", re.IGNORECASE)
 
-_EMPTY_VALUE_TOKENS = {"n/a", "na", "nil", "none", "-", "--", "—"}
+_EMPTY_VALUE_TOKENS = {
+    "n/a",
+    "na",
+    "nil",
+    "none",
+    "nan",
+    "null",
+    "#n/a",
+    "#na",
+    "#value!",
+    "#ref!",
+    "#name?",
+    "#div/0!",
+    "#num!",
+    "-",
+    "--",
+    "—",
+}
+
+
+def is_no_auxiliary_category(main_machine: Optional[str]) -> bool:
+    """Return True for main categories (Utility/Utilities, Assembly) that have no sub-machines."""
+    if not main_machine:
+        return False
+    norm = re.sub(r"\s+", " ", main_machine).strip().lower()
+    return (
+        norm in {"utility", "utilities", "assembly", "aseembly"}
+        or norm.startswith(("utilit", "assembl", "aseembl"))
+    )
 
 _DATE_FORMATS = (
     "%d.%m.%Y",
@@ -380,11 +426,11 @@ def _parse_approx_cost(value: Any) -> tuple[Optional[Decimal], Optional[str]]:
         return None, None
     if isinstance(value, Decimal):
         if value.is_nan() or value.is_infinite():
-            return None, f"Invalid ApproxCostInr '{value}'; stored as NULL."
+            return None, None
         return value.quantize(Decimal("0.01")), None
     if isinstance(value, (int, float)):
         if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-            return None, f"Invalid ApproxCostInr '{value}'; stored as NULL."
+            return None, None
         try:
             dec = Decimal(str(value))
             if dec < 0:
@@ -438,7 +484,9 @@ def _read_excel_matrix(
     merged_rows: set[int] = set()
 
     if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx"):
-        wb = xlrd.open_workbook(file_contents=file_bytes)
+        if xlrd is None:
+            raise ValueError("Install xlrd to import .xls files.")
+        wb = xlrd.open_workbook(file_contents=file_bytes, formatting_info=True)
         if wb.nsheets == 0:
             raise ValueError("The uploaded Excel workbook contains no sheets.")
 
@@ -596,6 +644,7 @@ def parse_machine_excel(
     current_sub_category: Optional[str] = None
     main_block_index = 0
     col_map: dict[int, str] = {}
+    cost_multiplier = Decimal("1")
     seen_main_machines: set[str] = set()
     seen_sub_categories: set[str] = set()
 
@@ -627,13 +676,16 @@ def parse_machine_excel(
         # 5. Detect column header row (initial or repeated under each section)
         detected_headers = _is_header_row(row_vals)
         if detected_headers:
-            # Merge with existing col_map so columns omitted from a repeated section header
-            # (e.g., ApproxCostInr in ROBOT / UTILITIES / ASSEMBLY) remain mapped.
-            for field_name in set(detected_headers.values()):
-                for existing_idx, existing_field in list(col_map.items()):
-                    if existing_field == field_name:
-                        del col_map[existing_idx]
-            col_map.update(detected_headers)
+            # Repeated headers may omit cost even when data continues in that column.
+            # Preserve only the previously declared cost column if its header is blank.
+            previous_cost = next((i for i, f in col_map.items() if f == "ApproxCostInr"), None)
+            col_map = dict(detected_headers)
+            if "ApproxCostInr" in col_map.values():
+                cost_col = next(i for i, f in col_map.items() if f == "ApproxCostInr")
+                cost_header = _normalize_header(row_vals[cost_col])
+                cost_multiplier = Decimal("10000000") if "cr" in cost_header else (Decimal("100000") if "lakh" in cost_header else Decimal("1"))
+            elif previous_cost is not None and previous_cost not in col_map and (previous_cost >= len(row_vals) or clean_optional_str(row_vals[previous_cost]) is None):
+                col_map[previous_cost] = "ApproxCostInr"
             continue
 
         # 6. Detect (Main) or (Auxiliary section header row
@@ -677,22 +729,25 @@ def parse_machine_excel(
                 field_values[field_name] = row_vals[col_idx]
 
         machine_name = clean_optional_str(field_values.get("MachineName"), max_length=400)
-        sno = _parse_sno(field_values.get("Sno"))
+        sno = _parse_sno(row_vals[0]) if row_vals else None
         category = (
-            clean_optional_str(field_values.get("Category"), max_length=200)
+            clean_nullable_field(field_values.get("Category"), max_length=200)
             if current_mode == "MAIN"
-            else None
+            else current_sub_category
         )
         machine_sr_no = clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
-        model = clean_optional_str(field_values.get("Model"), max_length=200)
-        make = clean_optional_str(field_values.get("Make"), max_length=200)
-        machine_type = clean_optional_str(field_values.get("Type"), max_length=200)
+        model = clean_nullable_field(field_values.get("Model"), max_length=200)
+        make = clean_nullable_field(field_values.get("Make"), max_length=200)
+        machine_type = clean_nullable_field(field_values.get("Type"), max_length=200)
         serial_no = clean_serial_no(field_values.get("SerialNo"), max_length=200)
-        max_connect = clean_optional_str(field_values.get("MaxConnect"), max_length=200)
+        max_connect = clean_nullable_field(field_values.get("MaxConnect"), max_length=200)
 
         year_of_manu, year_warn = _parse_year(field_values.get("YearOfManu"))
         install_date, date_warn = _parse_install_date(field_values.get("InstallDate"))
         approx_cost, cost_warn = _parse_approx_cost(field_values.get("ApproxCostInr"))
+
+        if approx_cost is not None:
+            approx_cost *= cost_multiplier
 
         effective_main_machine = current_main_machine or "GENERAL"
 
@@ -765,4 +820,79 @@ def parse_machine_excel(
             )
         )
 
+    # Validate the exact group/Sno link, not row order or manufacturer serial.
+    parent_keys = {}
+    for row in result.main_rows:
+        key = (row.main_block_index, row.Sno)
+        parent_keys.setdefault(key, []).append(row)
+    for row in result.rows:
+        reason = None
+        if row.Sno is None or row.Sno <= 0:
+            reason = "Missing or invalid first-column Sno."
+        elif row.row_type == "SUB":
+            matches = parent_keys.get((row.main_block_index, row.Sno), [])
+            if len(matches) != 1:
+                reason = f"Expected exactly one parent for Sno {row.Sno}; found {len(matches)}."
+            elif is_no_auxiliary_category(row.MainMachine):
+                reason = "Unexpected auxiliary in Utilities/Assembly."
+        if reason:
+            result.errors.append(RowParseIssue(row.row_number, row.row_type, row.MainMachine,
+                row.SubCategory, row.MachineName, row.MachineSrNo, row.SerialNo, reason))
     return result
+
+
+# SQL Server persistence: pass a dedicated pyodbc connection with autocommit=False.
+# This function commits once, or rolls back the entire upload on failure.
+# Deliberately refuses to append to an already imported main group.
+def save_machine_excel(connection, parsed: ExcelParseResult) -> dict:
+    if parsed.errors:
+        raise ValueError("Excel validation failed: " + "; ".join(
+            f"row {e.row_number}: {e.reason}" for e in parsed.errors))
+    if not parsed.main_rows:
+        raise ValueError("No main machines found.")
+    if connection.autocommit:
+        raise ValueError("Use a dedicated connection with autocommit=False.")
+    cursor = connection.cursor()
+    columns = ("MainMachine", "Sno", "MachineName", "Category", "Model", "Make",
+               "Type", "SerialNo", "YearOfManu", "InstallDate", "MaxConnect", "ApproxCostInr")
+    def insert(table, row, parent_id=None):
+        names = list(columns)
+        values = [getattr(row, col) for col in columns]
+        if table == "subMachineList":
+            names += ["ParentMachineId", "SubCategory"]
+            values += [parent_id, row.SubCategory]
+        sql = (f"INSERT INTO dbo.[{table}] (" + ", ".join(f"[{c}]" for c in names)
+               + ", [CreatedAt], [UpdatedAt]) OUTPUT INSERTED.[MachineId] VALUES ("
+               + ", ".join("?" for _ in values) + ", SYSUTCDATETIME(), SYSUTCDATETIME());")
+        cursor.execute(sql, *values)
+        return int(cursor.fetchone()[0])
+    try:
+        cursor.execute("SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
+        # No automatic deletion or overwriting of existing production data.
+        for group in sorted({r.MainMachine for r in parsed.main_rows}):
+            cursor.execute("SELECT COUNT_BIG(*) FROM dbo.MachineList WITH (UPDLOCK, HOLDLOCK) WHERE MainMachine = ?", group)
+            if cursor.fetchone()[0]:
+                raise ValueError(f"Main group {group!r} already exists. Review existing records before importing again.")
+        parents = {}
+        for row in parsed.main_rows:
+            machine_id = insert("MachineList", row)
+            parents.setdefault((row.main_block_index, row.Sno), []).append(machine_id)
+        for row in parsed.sub_rows:
+            ids = parents.get((row.main_block_index, row.Sno), [])
+            if len(ids) != 1:
+                raise ValueError(f"Row {row.row_number}: parent missing or ambiguous.")
+            insert("subMachineList", row, ids[0])
+        connection.commit()
+        return {"sheet_name": parsed.sheet_name, "main_count": len(parsed.main_rows),
+                "sub_count": len(parsed.sub_rows), "total_count": len(parsed.rows),
+                "warnings": [{"row": w.row_number, "reason": w.reason} for w in parsed.warnings]}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def upload_machine_excel(connection, file_bytes: bytes, filename: str, requested_sheet=None):
+    parsed = parse_machine_excel(file_bytes, filename, requested_sheet)
+    return save_machine_excel(connection, parsed)

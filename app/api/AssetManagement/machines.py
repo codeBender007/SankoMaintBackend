@@ -38,8 +38,12 @@ from app.schemas.machine import (
     SubMachineOut,
     SubMachineSingleResponse,
     SubMachineUpdate,
+    clean_machine_sr_no,
 )
-from app.utils.machine_excel_parser import parse_machine_excel
+from app.utils.machine_excel_parser import (
+    is_no_auxiliary_category,
+    parse_machine_excel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,31 +241,44 @@ def _check_machine_serial_unique(
         )
 
 
+def _norm_sr_key(sr_no: Optional[str]) -> Optional[str]:
+    cleaned = clean_machine_sr_no(sr_no)
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    if lower.isdigit():
+        return str(int(lower))
+    return lower
+
+
 def _register_sr_no(mapping: dict[str, int], sr_no: Optional[str], machine_id: int) -> None:
-    if not sr_no:
-        return
-    cleaned = sr_no.strip().lower()
+    cleaned = clean_machine_sr_no(sr_no)
     if not cleaned:
         return
-    mapping[cleaned] = machine_id
-    if cleaned.isdigit():
-        norm_num = str(int(cleaned))
-        mapping.setdefault(norm_num, machine_id)
+    lower = cleaned.lower()
+    mapping[lower] = machine_id
+    if lower.isdigit():
+        mapping.setdefault(str(int(lower)), machine_id)
 
 
 def _lookup_sr_no(mapping: dict[str, int], sr_no: Optional[str]) -> Optional[int]:
-    if not sr_no:
-        return None
-    cleaned = sr_no.strip().lower()
+    cleaned = clean_machine_sr_no(sr_no)
     if not cleaned:
         return None
-    if cleaned in mapping:
-        return mapping[cleaned]
-    if cleaned.isdigit():
-        norm_num = str(int(cleaned))
+    lower = cleaned.lower()
+    if lower in mapping:
+        return mapping[lower]
+    if lower.isdigit():
+        norm_num = str(int(lower))
         if norm_num in mapping:
             return mapping[norm_num]
     return None
+
+
+def _serials_conflict(incoming_serial: Optional[str], existing_serial: Optional[str]) -> bool:
+    if not incoming_serial or not existing_serial:
+        return False
+    return incoming_serial.strip().lower() != existing_serial.strip().lower()
 
 
 # ---------------------------------------------------------------------------
@@ -277,12 +294,13 @@ def _lookup_sr_no(mapping: dict[str, int], sr_no: Optional[str]) -> Optional[int
 async def upload_machines_excel(
     file: UploadFile = File(...),
     sheet_name: Optional[str] = Query(default=None),
-    duplicate_mode: Literal["skip", "nullify_duplicate_serial", "allow"] = Query(
+    duplicate_mode: Literal["skip", "upsert", "nullify_duplicate_serial", "allow"] = Query(
         default="skip",
         description=(
-            "'skip' skips rows whose non-empty SerialNo duplicates an existing record or earlier row in the same table; "
-            "'nullify_duplicate_serial' inserts the row with SerialNo set to NULL and logs a warning; "
-            "'allow' inserts duplicate SerialNo values as-is."
+            "'skip' skips rows matching an existing record (by SerialNo or MainMachine+MachineName+MachineSrNo/Sno); "
+            "'upsert' updates matched existing records in place and inserts new ones; "
+            "'nullify_duplicate_serial' inserts rows with duplicate SerialNo set to NULL and logs a warning; "
+            "'allow' inserts all parsed rows as new records."
         ),
     ),
     db: Session = Depends(get_db),
@@ -325,37 +343,52 @@ async def upload_machines_excel(
             detail="No machine rows were detected in the uploaded Excel sheet.",
         )
 
-    # Pre-load existing serials and (MainMachine, MachineSrNo) lookups for duplicate & FK handling
-    existing_main_rows = db.query(
-        MachineList.MachineId,
-        MachineList.MainMachine,
-        MachineList.MachineSrNo,
-        MachineList.SerialNo,
-    ).all()
-
-    existing_main_serials: dict[str, int] = {}
+    # Pre-load existing MachineList & SubMachineList records for NULL-safe matching & FK lookup
+    existing_main_objs = db.query(MachineList).all()
+    main_by_serial: dict[str, MachineList] = {}
+    main_by_name_sr: dict[tuple[str, str, str], MachineList] = {}
+    main_by_name_null_sr_sno: dict[tuple[str, str, int], MachineList] = {}
+    main_by_name_null_sr: dict[tuple[str, str], MachineList] = {}
     existing_db_sr_by_main: dict[str, dict[str, int]] = {}
-    for mid, main_name, sr_no, serial_no in existing_main_rows:
-        if serial_no and serial_no.strip():
-            existing_main_serials[serial_no.strip().lower()] = mid
-        if main_name and sr_no and sr_no.strip():
+
+    def _index_main_obj(obj: MachineList) -> None:
+        if obj.SerialNo and obj.SerialNo.strip():
+            main_by_serial[obj.SerialNo.strip().lower()] = obj
+        m_key = (obj.MainMachine or "").strip().lower()
+        n_key = (obj.MachineName or "").strip().lower()
+        sr_key = _norm_sr_key(obj.MachineSrNo)
+        if m_key and n_key:
+            if sr_key is not None:
+                main_by_name_sr[(m_key, n_key, sr_key)] = obj
+            elif obj.Sno is not None:
+                main_by_name_null_sr_sno[(m_key, n_key, obj.Sno)] = obj
+            else:
+                main_by_name_null_sr[(m_key, n_key)] = obj
+        if m_key and sr_key is not None and not is_no_auxiliary_category(obj.MainMachine):
             _register_sr_no(
-                existing_db_sr_by_main.setdefault(main_name.strip().lower(), {}),
-                sr_no,
-                mid,
+                existing_db_sr_by_main.setdefault(m_key, {}),
+                obj.MachineSrNo,
+                obj.MachineId,
             )
 
-    existing_sub_serial_rows = (
-        db.query(SubMachineList.SerialNo)
-        .filter(SubMachineList.SerialNo.isnot(None), SubMachineList.SerialNo != "")
-        .all()
-    )
-    existing_sub_serials = {
-        row[0].strip().lower() for row in existing_sub_serial_rows if row[0]
-    }
+    for existing_obj in existing_main_objs:
+        _index_main_obj(existing_obj)
 
-    seen_main_serials: dict[str, int] = {}
-    seen_sub_serials: set[str] = set()
+    existing_sub_objs = db.query(SubMachineList).all()
+    sub_by_serial: dict[str, SubMachineList] = {}
+    sub_by_identity: dict[tuple[int, str, str, str, Optional[int]], SubMachineList] = {}
+
+    def _index_sub_obj(obj: SubMachineList) -> None:
+        if obj.SerialNo and obj.SerialNo.strip():
+            sub_by_serial[obj.SerialNo.strip().lower()] = obj
+        s_cat = (obj.SubCategory or "").strip().lower()
+        s_name = (obj.MachineName or "").strip().lower()
+        s_sr = _norm_sr_key(obj.MachineSrNo) or ""
+        sub_by_identity[(obj.MachineId, s_cat, s_name, s_sr, obj.Sno)] = obj
+
+    for existing_sub in existing_sub_objs:
+        _index_sub_obj(existing_sub)
+
     block_sr_maps: dict[int, dict[str, int]] = {}
 
     warnings = [
@@ -387,61 +420,111 @@ async def upload_machines_excel(
 
     inserted_main_count = 0
     inserted_sub_count = 0
+    updated_main_count = 0
+    updated_sub_count = 0
     skipped_main_count = sum(1 for e in parsed.errors if e.row_type == "MAIN")
     skipped_sub_count = sum(1 for e in parsed.errors if e.row_type == "SUB")
+
+    def _find_matching_main(row) -> tuple[Optional[MachineList], Optional[str]]:
+        if row.SerialNo:
+            matched_serial = main_by_serial.get(row.SerialNo.lower())
+            if matched_serial is not None:
+                return matched_serial, f"SerialNo '{row.SerialNo}'"
+
+        m_key = (row.MainMachine or "").strip().lower()
+        n_key = (row.MachineName or "").strip().lower()
+        sr_key = _norm_sr_key(row.MachineSrNo)
+
+        if sr_key is not None:
+            candidate = main_by_name_sr.get((m_key, n_key, sr_key))
+            if candidate is not None and not _serials_conflict(row.SerialNo, candidate.SerialNo):
+                return candidate, "(MainMachine, MachineName, MachineSrNo)"
+        else:
+            # MachineSrNo is NULL (e.g., Utility / Assembly) -> match safely without NULL == NULL SQL traps
+            candidate = None
+            if row.Sno is not None:
+                candidate = main_by_name_null_sr_sno.get((m_key, n_key, row.Sno))
+            if candidate is None and row.Sno is None:
+                candidate = main_by_name_null_sr.get((m_key, n_key))
+            if candidate is not None and not _serials_conflict(row.SerialNo, candidate.SerialNo):
+                return candidate, "(MainMachine, MachineName)"
+
+        return None, None
 
     try:
         for row in parsed.rows:
             if row.row_type == "MAIN":
                 block_map = block_sr_maps.setdefault(row.main_block_index, {})
                 serial_value = row.SerialNo
+                matched_main, match_reason = (
+                    _find_matching_main(row) if duplicate_mode != "allow" else (None, None)
+                )
 
-                if serial_value and duplicate_mode != "allow":
-                    serial_key = serial_value.lower()
-                    in_db_id = existing_main_serials.get(serial_key)
-                    in_file_id = seen_main_serials.get(serial_key)
+                if matched_main is not None:
+                    if duplicate_mode == "upsert":
+                        # Avoid unique serial conflict with a different row
+                        if (
+                            serial_value
+                            and serial_value.lower() in main_by_serial
+                            and main_by_serial[serial_value.lower()].MachineId != matched_main.MachineId
+                        ):
+                            serial_value = matched_main.SerialNo
 
-                    if in_db_id is not None or in_file_id is not None:
-                        dup_source = (
-                            "already exists in dbo.MachineList"
-                            if in_db_id is not None
-                            else "appeared earlier in this uploaded file"
+                        matched_main.MainMachine = row.MainMachine
+                        matched_main.Sno = row.Sno
+                        matched_main.MachineName = row.MachineName
+                        matched_main.Category = row.Category
+                        matched_main.MachineSrNo = row.MachineSrNo
+                        matched_main.Model = row.Model
+                        matched_main.Make = row.Make
+                        matched_main.Type = row.Type
+                        matched_main.SerialNo = serial_value
+                        matched_main.YearOfManu = row.YearOfManu
+                        matched_main.InstallDate = row.InstallDate
+                        matched_main.MaxConnect = row.MaxConnect
+                        matched_main.ApproxCostInr = row.ApproxCostInr
+                        matched_main.UpdatedAt = func.sysdatetime()
+                        db.flush()
+
+                        updated_main_count += 1
+                        _index_main_obj(matched_main)
+                        if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
+                            _register_sr_no(block_map, row.MachineSrNo, matched_main.MachineId)
+                        continue
+
+                    if duplicate_mode == "skip":
+                        skipped_main_count += 1
+                        if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
+                            _register_sr_no(block_map, row.MachineSrNo, matched_main.MachineId)
+                        warnings.append(
+                            ExcelUploadRowIssue(
+                                row_number=row.row_number,
+                                row_type="MAIN",
+                                main_machine=row.MainMachine,
+                                machine_name=row.MachineName,
+                                machine_sr_no=row.MachineSrNo,
+                                serial_no=serial_value,
+                                reason=f"Skipped duplicate main machine matched by {match_reason}.",
+                            )
                         )
-                        if duplicate_mode == "skip":
-                            skipped_main_count += 1
-                            existing_mid = in_db_id if in_db_id is not None else in_file_id
-                            if existing_mid is not None:
-                                _register_sr_no(block_map, row.MachineSrNo, existing_mid)
-                            warnings.append(
-                                ExcelUploadRowIssue(
-                                    row_number=row.row_number,
-                                    row_type="MAIN",
-                                    main_machine=row.MainMachine,
-                                    machine_name=row.MachineName,
-                                    machine_sr_no=row.MachineSrNo,
-                                    serial_no=serial_value,
-                                    reason=(
-                                        f"Skipped duplicate SerialNo '{serial_value}' ({dup_source})."
-                                    ),
-                                )
+                        continue
+
+                    if duplicate_mode == "nullify_duplicate_serial" and serial_value and serial_value.lower() in main_by_serial:
+                        warnings.append(
+                            ExcelUploadRowIssue(
+                                row_number=row.row_number,
+                                row_type="MAIN",
+                                main_machine=row.MainMachine,
+                                machine_name=row.MachineName,
+                                machine_sr_no=row.MachineSrNo,
+                                serial_no=serial_value,
+                                reason=(
+                                    f"Duplicate SerialNo '{serial_value}'; "
+                                    "inserted with SerialNo=NULL."
+                                ),
                             )
-                            continue
-                        else:
-                            warnings.append(
-                                ExcelUploadRowIssue(
-                                    row_number=row.row_number,
-                                    row_type="MAIN",
-                                    main_machine=row.MainMachine,
-                                    machine_name=row.MachineName,
-                                    machine_sr_no=row.MachineSrNo,
-                                    serial_no=serial_value,
-                                    reason=(
-                                        f"Duplicate SerialNo '{serial_value}' ({dup_source}); "
-                                        "inserted with SerialNo=NULL."
-                                    ),
-                                )
-                            )
-                            serial_value = None
+                        )
+                        serial_value = None
 
                 machine = MachineList(
                     MainMachine=row.MainMachine,
@@ -462,12 +545,52 @@ async def upload_machines_excel(
                 db.flush()  # Populate identity MachineId inside the active transaction
 
                 inserted_main_count += 1
-                if serial_value:
-                    seen_main_serials[serial_value.lower()] = machine.MachineId
-                _register_sr_no(block_map, row.MachineSrNo, machine.MachineId)
+                _index_main_obj(machine)
+                if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
+                    _register_sr_no(block_map, row.MachineSrNo, machine.MachineId)
 
             else:
-                # SUB (Auxiliary) row -> resolve parent MachineId via MachineSrNo
+                # SUB (Auxiliary) row -> only link when category supports auxiliaries and MachineSrNo is non-null
+                if is_no_auxiliary_category(row.MainMachine):
+                    skipped_sub_count += 1
+                    reason = (
+                        f"Skipped auxiliary row: '{row.MainMachine}' category does not link to sub-machines."
+                    )
+                    logger.info("Excel row %s: %s", row.row_number, reason)
+                    warnings.append(
+                        ExcelUploadRowIssue(
+                            row_number=row.row_number,
+                            row_type="SUB",
+                            main_machine=row.MainMachine,
+                            sub_category=row.SubCategory,
+                            machine_name=row.MachineName,
+                            machine_sr_no=row.MachineSrNo,
+                            serial_no=row.SerialNo,
+                            reason=reason,
+                        )
+                    )
+                    continue
+
+                if row.MachineSrNo is None:
+                    skipped_sub_count += 1
+                    reason = (
+                        f"Skipped auxiliary row: blank/NULL MachineSrNo under '{row.MainMachine}'."
+                    )
+                    logger.warning("Excel row %s: %s", row.row_number, reason)
+                    warnings.append(
+                        ExcelUploadRowIssue(
+                            row_number=row.row_number,
+                            row_type="SUB",
+                            main_machine=row.MainMachine,
+                            sub_category=row.SubCategory,
+                            machine_name=row.MachineName,
+                            machine_sr_no=None,
+                            serial_no=row.SerialNo,
+                            reason=reason,
+                        )
+                    )
+                    continue
+
                 block_map = block_sr_maps.get(row.main_block_index, {})
                 parent_machine_id = _lookup_sr_no(block_map, row.MachineSrNo)
 
@@ -482,8 +605,6 @@ async def upload_machines_excel(
                     reason = (
                         f"Skipped auxiliary row: no parent machine found matching "
                         f"MachineSrNo='{row.MachineSrNo}' under '{row.MainMachine}'."
-                        if row.MachineSrNo
-                        else f"Skipped auxiliary row: missing MachineSrNo to link under '{row.MainMachine}'."
                     )
                     logger.warning("Excel row %s: %s", row.row_number, reason)
                     warnings.append(
@@ -501,55 +622,95 @@ async def upload_machines_excel(
                     continue
 
                 serial_value = row.SerialNo
-                if serial_value and duplicate_mode != "allow":
-                    serial_key = serial_value.lower()
-                    in_db = serial_key in existing_sub_serials
-                    in_file = serial_key in seen_sub_serials
+                sub_category_value = row.SubCategory or "AUXILIARY"
+                sub_identity_key = (
+                    parent_machine_id,
+                    sub_category_value.strip().lower(),
+                    row.MachineName.strip().lower(),
+                    _norm_sr_key(row.MachineSrNo) or "",
+                    row.Sno,
+                )
 
-                    if in_db or in_file:
-                        dup_source = (
-                            "already exists in dbo.SubMachineList"
-                            if in_db
-                            else "appeared earlier in this uploaded file"
+                matched_sub: Optional[SubMachineList] = None
+                sub_match_reason: Optional[str] = None
+                if duplicate_mode != "allow":
+                    if serial_value and serial_value.lower() in sub_by_serial:
+                        matched_sub = sub_by_serial[serial_value.lower()]
+                        sub_match_reason = f"SerialNo '{serial_value}'"
+                    elif sub_identity_key in sub_by_identity:
+                        candidate_sub = sub_by_identity[sub_identity_key]
+                        if not _serials_conflict(serial_value, candidate_sub.SerialNo):
+                            matched_sub = candidate_sub
+                            sub_match_reason = "(MachineId, SubCategory, MachineName, MachineSrNo)"
+
+                if matched_sub is not None:
+                    if duplicate_mode == "upsert":
+                        if (
+                            serial_value
+                            and serial_value.lower() in sub_by_serial
+                            and sub_by_serial[serial_value.lower()].SubMachineId != matched_sub.SubMachineId
+                        ):
+                            serial_value = matched_sub.SerialNo
+
+                        matched_sub.MachineId = parent_machine_id
+                        matched_sub.SubCategory = sub_category_value
+                        matched_sub.Sno = row.Sno
+                        matched_sub.MachineName = row.MachineName
+                        matched_sub.MachineSrNo = row.MachineSrNo
+                        matched_sub.Model = row.Model
+                        matched_sub.Make = row.Make
+                        matched_sub.Type = row.Type
+                        matched_sub.SerialNo = serial_value
+                        matched_sub.YearOfManu = row.YearOfManu
+                        matched_sub.InstallDate = row.InstallDate
+                        matched_sub.MaxConnect = row.MaxConnect
+                        matched_sub.ApproxCostInr = row.ApproxCostInr
+                        matched_sub.UpdatedAt = func.sysdatetime()
+                        db.flush()
+
+                        updated_sub_count += 1
+                        _index_sub_obj(matched_sub)
+                        continue
+
+                    if duplicate_mode == "skip":
+                        skipped_sub_count += 1
+                        warnings.append(
+                            ExcelUploadRowIssue(
+                                row_number=row.row_number,
+                                row_type="SUB",
+                                main_machine=row.MainMachine,
+                                sub_category=sub_category_value,
+                                machine_name=row.MachineName,
+                                machine_sr_no=row.MachineSrNo,
+                                serial_no=serial_value,
+                                reason=(
+                                    f"Skipped duplicate sub-machine matched by {sub_match_reason}."
+                                ),
+                            )
                         )
-                        if duplicate_mode == "skip":
-                            skipped_sub_count += 1
-                            warnings.append(
-                                ExcelUploadRowIssue(
-                                    row_number=row.row_number,
-                                    row_type="SUB",
-                                    main_machine=row.MainMachine,
-                                    sub_category=row.SubCategory,
-                                    machine_name=row.MachineName,
-                                    machine_sr_no=row.MachineSrNo,
-                                    serial_no=serial_value,
-                                    reason=(
-                                        f"Skipped duplicate sub-machine SerialNo '{serial_value}' ({dup_source})."
-                                    ),
-                                )
+                        continue
+
+                    if duplicate_mode == "nullify_duplicate_serial" and serial_value and serial_value.lower() in sub_by_serial:
+                        warnings.append(
+                            ExcelUploadRowIssue(
+                                row_number=row.row_number,
+                                row_type="SUB",
+                                main_machine=row.MainMachine,
+                                sub_category=sub_category_value,
+                                machine_name=row.MachineName,
+                                machine_sr_no=row.MachineSrNo,
+                                serial_no=serial_value,
+                                reason=(
+                                    f"Duplicate sub-machine SerialNo '{serial_value}'; "
+                                    "inserted with SerialNo=NULL."
+                                ),
                             )
-                            continue
-                        else:
-                            warnings.append(
-                                ExcelUploadRowIssue(
-                                    row_number=row.row_number,
-                                    row_type="SUB",
-                                    main_machine=row.MainMachine,
-                                    sub_category=row.SubCategory,
-                                    machine_name=row.MachineName,
-                                    machine_sr_no=row.MachineSrNo,
-                                    serial_no=serial_value,
-                                    reason=(
-                                        f"Duplicate sub-machine SerialNo '{serial_value}' ({dup_source}); "
-                                        "inserted with SerialNo=NULL."
-                                    ),
-                                )
-                            )
-                            serial_value = None
+                        )
+                        serial_value = None
 
                 sub_machine = SubMachineList(
                     MachineId=parent_machine_id,
-                    SubCategory=row.SubCategory or "AUXILIARY",
+                    SubCategory=sub_category_value,
                     Sno=row.Sno,
                     MachineName=row.MachineName,
                     MachineSrNo=row.MachineSrNo,
@@ -563,9 +724,9 @@ async def upload_machines_excel(
                     ApproxCostInr=row.ApproxCostInr,
                 )
                 db.add(sub_machine)
+                db.flush()
                 inserted_sub_count += 1
-                if serial_value:
-                    seen_sub_serials.add(serial_value.lower())
+                _index_sub_obj(sub_machine)
 
         db.commit()
     except IntegrityError as exc:
@@ -586,22 +747,35 @@ async def upload_machines_excel(
 
     total_parsed = len(parsed.rows) + len(parsed.errors)
     inserted_count = inserted_main_count + inserted_sub_count
+    updated_count = updated_main_count + updated_sub_count
     skipped_count = skipped_main_count + skipped_sub_count + sum(
         1 for e in parsed.errors if e.row_type not in {"MAIN", "SUB"}
     )
+
+    msg_parts = [
+        f"{inserted_main_count} main machine(s) and {inserted_sub_count} sub-machine(s) inserted",
+    ]
+    if updated_count:
+        msg_parts.append(
+            f"{updated_main_count} main machine(s) and {updated_sub_count} sub-machine(s) updated"
+        )
+    msg_parts.append(f"{skipped_count} skipped")
 
     return ExcelUploadResponse(
         success=True,
         message=(
             f"Processed {total_parsed} row(s) from sheet '{parsed.sheet_name}': "
-            f"{inserted_main_count} main machine(s) and {inserted_sub_count} sub-machine(s) inserted, "
-            f"{skipped_count} skipped."
+            + ", ".join(msg_parts)
+            + "."
         ),
         sheet_name=parsed.sheet_name,
         total_rows_parsed=total_parsed,
         inserted_count=inserted_count,
         inserted_main_count=inserted_main_count,
         inserted_sub_count=inserted_sub_count,
+        updated_count=updated_count,
+        updated_main_count=updated_main_count,
+        updated_sub_count=updated_sub_count,
         skipped_count=skipped_count,
         skipped_main_count=skipped_main_count,
         skipped_sub_count=skipped_sub_count,
@@ -794,24 +968,105 @@ def _query_sub_machines(
     db: Session,
     *,
     machine_id: Optional[int] = None,
+    machine_sr_no: Optional[str] = None,
+    sr_no_filter_requested: bool = False,
     sub_category: Optional[str] = None,
     search: Optional[str] = None,
+    parent_machine: Optional[MachineList] = None,
 ) -> SubMachineListResponse:
+    """
+    Query dbo.SubMachineList cleanly:
+    - When machine_id is provided, query by MachineId first.
+    - Only fall back to MachineSrNo when MachineId has 0 linked rows, the parent is NOT a
+      Utility/Assembly category, and MachineSrNo IS NOT NULL (non-empty).
+    - Return an empty list cleanly for Utility/Assembly or NULL MachineSrNo instead of
+      matching unrelated NULL rows.
+    """
     base_query = db.query(SubMachineList)
-    if machine_id is not None:
-        base_query = base_query.filter(SubMachineList.MachineId == machine_id)
-
-    distinct_sub_cats_query = (
-        db.query(SubMachineList.SubCategory)
-        .filter(
-            SubMachineList.SubCategory.isnot(None),
-            SubMachineList.SubCategory != "",
-        )
+    distinct_sub_cats_query = db.query(SubMachineList.SubCategory).filter(
+        SubMachineList.SubCategory.isnot(None),
+        SubMachineList.SubCategory != "",
     )
+
     if machine_id is not None:
-        distinct_sub_cats_query = distinct_sub_cats_query.filter(
-            SubMachineList.MachineId == machine_id
+        if parent_machine is None:
+            parent_machine = (
+                db.query(MachineList)
+                .filter(MachineList.MachineId == machine_id)
+                .first()
+            )
+        if parent_machine is None:
+            return SubMachineListResponse(
+                success=True,
+                total=0,
+                machine_id=machine_id,
+                sub_categories=[],
+                sub_machines=[],
+            )
+
+        has_direct_links = (
+            db.query(SubMachineList.SubMachineId)
+            .filter(SubMachineList.MachineId == machine_id)
+            .first()
+            is not None
         )
+
+        if has_direct_links:
+            base_query = base_query.filter(SubMachineList.MachineId == machine_id)
+            distinct_sub_cats_query = distinct_sub_cats_query.filter(
+                SubMachineList.MachineId == machine_id
+            )
+        else:
+            # Utility & Assembly machines do not have auxiliaries; never match NULL MachineSrNo
+            if is_no_auxiliary_category(parent_machine.MainMachine):
+                return SubMachineListResponse(
+                    success=True,
+                    total=0,
+                    machine_id=machine_id,
+                    sub_categories=[],
+                    sub_machines=[],
+                )
+
+            fallback_sr = clean_machine_sr_no(
+                parent_machine.MachineSrNo
+                if parent_machine.MachineSrNo is not None
+                else machine_sr_no
+            )
+            if fallback_sr is None:
+                return SubMachineListResponse(
+                    success=True,
+                    total=0,
+                    machine_id=machine_id,
+                    sub_categories=[],
+                    sub_machines=[],
+                )
+
+            sr_filter = (
+                SubMachineList.MachineSrNo.isnot(None),
+                SubMachineList.MachineSrNo != "",
+                func.lower(SubMachineList.MachineSrNo) == fallback_sr.lower(),
+            )
+            base_query = base_query.filter(*sr_filter)
+            distinct_sub_cats_query = distinct_sub_cats_query.filter(*sr_filter)
+
+    elif sr_no_filter_requested:
+        cleaned_sr = clean_machine_sr_no(machine_sr_no)
+        if cleaned_sr is None:
+            return SubMachineListResponse(
+                success=True,
+                total=0,
+                machine_id=None,
+                sub_categories=[],
+                sub_machines=[],
+            )
+        sr_filter = (
+            SubMachineList.MachineSrNo.isnot(None),
+            SubMachineList.MachineSrNo != "",
+            func.lower(SubMachineList.MachineSrNo) == cleaned_sr.lower(),
+        )
+        base_query = base_query.filter(*sr_filter)
+        distinct_sub_cats_query = distinct_sub_cats_query.filter(*sr_filter)
+
     sub_categories = [
         r[0]
         for r in distinct_sub_cats_query.distinct()
@@ -856,18 +1111,24 @@ def _query_sub_machines(
 def get_sub_machines(
     machine_id: Optional[int] = Query(default=None, ge=1),
     machineId: Optional[int] = Query(default=None, ge=1),
+    machine_sr_no: Optional[str] = Query(default=None),
+    machineSrNo: Optional[str] = Query(default=None),
     sub_category: Optional[str] = Query(default=None),
     subCategory: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     _: User = Depends(_require_view_machines),
 ) -> SubMachineListResponse:
-    """Filter 3 API: Sub-machines from dbo.SubMachineList filtered by MachineId and optional SubCategory."""
+    """Filter 3 API: Sub-machines from dbo.SubMachineList filtered by MachineId (with safe non-null MachineSrNo fallback) and optional SubCategory."""
     effective_machine_id = machine_id if machine_id is not None else machineId
+    sr_param_passed = machine_sr_no is not None or machineSrNo is not None
+    effective_sr_no = machine_sr_no if machine_sr_no is not None else machineSrNo
     effective_sub_cat = sub_category if sub_category is not None else subCategory
     return _query_sub_machines(
         db,
         machine_id=effective_machine_id,
+        machine_sr_no=effective_sr_no,
+        sr_no_filter_requested=sr_param_passed,
         sub_category=effective_sub_cat,
         search=search,
     )
@@ -1226,14 +1487,15 @@ def get_machine_sub_machines(
     db: Session = Depends(get_db),
     _: User = Depends(_require_view_machines),
 ) -> SubMachineListResponse:
-    """Filter 3 API (nested route): Sub-machines for a specific MachineId with optional SubCategory."""
-    _get_machine_or_404(db, machine_id)
+    """Filter 3 API (nested route): Sub-machines for a specific MachineId (with safe non-null MachineSrNo fallback) and optional SubCategory."""
+    parent_machine = _get_machine_or_404(db, machine_id)
     effective_sub_cat = sub_category if sub_category is not None else subCategory
     return _query_sub_machines(
         db,
         machine_id=machine_id,
         sub_category=effective_sub_cat,
         search=search,
+        parent_machine=parent_machine,
     )
 
 

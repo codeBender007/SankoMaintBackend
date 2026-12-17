@@ -6,15 +6,20 @@ from typing import Any, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-_EMPTY_STR_TOKENS = {"n/a", "na", "nil", "none", "-", "--", "—"}
-_EMPTY_SERIAL_TOKENS = {
-    "n/a",
-    "na",
-    "nil",
+_NULL_SENTINELS = {
+    "nan",
+    "null",
     "none",
-    "-",
-    "--",
-    "—",
+    "#n/a",
+    "#na",
+    "#value!",
+    "#ref!",
+    "#name?",
+    "#div/0!",
+    "#num!",
+}
+_EMPTY_STR_TOKENS = _NULL_SENTINELS | {"n/a", "na", "nil", "-", "--", "—"}
+_EMPTY_SERIAL_TOKENS = _EMPTY_STR_TOKENS | {
     "0",
     "not available",
     "not mentioned",
@@ -53,10 +58,20 @@ def clean_optional_str(value: Any, max_length: Optional[int] = None) -> Optional
     else:
         text = str(value)
     cleaned = re.sub(r"\s+", " ", text.replace("\r", " ").replace("\n", " ")).strip()
-    if not cleaned:
+    if not cleaned or cleaned.lower() in _NULL_SENTINELS:
         return None
     if max_length is not None and len(cleaned) > max_length:
         cleaned = cleaned[:max_length]
+    return cleaned
+
+
+def clean_nullable_field(value: Any, max_length: Optional[int] = 200) -> Optional[str]:
+    """Sanitize nullable text columns so blanks, NaN, NULL, and placeholder dashes become None."""
+    cleaned = clean_optional_str(value, max_length=max_length)
+    if cleaned is None:
+        return None
+    if cleaned.lower() in _EMPTY_STR_TOKENS:
+        return None
     return cleaned
 
 
@@ -91,7 +106,7 @@ def parse_optional_int(value: Any) -> Optional[int]:
         return value
     if isinstance(value, float):
         if math.isnan(value) or math.isinf(value):
-            raise ValueError(f"Invalid integer value: {value}")
+            return None
         if value.is_integer():
             return int(value)
         raise ValueError(f"Invalid integer value: {value}")
@@ -182,11 +197,11 @@ def parse_optional_decimal(value: Any) -> Optional[Decimal]:
         raise ValueError("Invalid cost value.")
     if isinstance(value, Decimal):
         if value.is_nan() or value.is_infinite():
-            raise ValueError("Invalid numeric cost value.")
+            return None
         return value.quantize(Decimal("0.01"))
     if isinstance(value, (int, float)):
         if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-            raise ValueError("Invalid numeric cost value.")
+            return None
         dec = Decimal(str(value))
         if dec < 0:
             raise ValueError("ApproxCostInr cannot be negative.")
@@ -314,7 +329,7 @@ class _SubMachineBaseInput(BaseModel):
     @field_validator("Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod
     def validate_optional_strings(cls, value: Any) -> Optional[str]:
-        return clean_optional_str(value, max_length=200)
+        return clean_nullable_field(value, max_length=200)
 
     @field_validator("SerialNo", mode="before")
     @classmethod
@@ -464,7 +479,7 @@ class SubMachineUpdate(BaseModel):
     @field_validator("Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod
     def validate_optional_strings(cls, value: Any) -> Optional[str]:
-        return clean_optional_str(value, max_length=200)
+        return clean_nullable_field(value, max_length=200)
 
     @field_validator("SerialNo", mode="before")
     @classmethod
@@ -667,7 +682,7 @@ class MachineCreate(BaseModel):
     @field_validator("Category", "Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod
     def validate_optional_strings(cls, value: Any) -> Optional[str]:
-        return clean_optional_str(value, max_length=200)
+        return clean_nullable_field(value, max_length=200)
 
     @field_validator("SerialNo", mode="before")
     @classmethod
@@ -805,7 +820,7 @@ class MachineUpdate(BaseModel):
     @field_validator("Category", "Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod
     def validate_optional_strings(cls, value: Any) -> Optional[str]:
-        return clean_optional_str(value, max_length=200)
+        return clean_nullable_field(value, max_length=200)
 
     @field_validator("SerialNo", mode="before")
     @classmethod
@@ -943,6 +958,9 @@ class ExcelUploadResponse(BaseModel):
     inserted_count: int
     inserted_main_count: int
     inserted_sub_count: int
+    updated_count: int = 0
+    updated_main_count: int = 0
+    updated_sub_count: int = 0
     skipped_count: int
     skipped_main_count: int = 0
     skipped_sub_count: int = 0
