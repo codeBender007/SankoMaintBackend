@@ -22,7 +22,6 @@ class MachineList(Base):
     Sno = Column(Integer, nullable=True)
     MachineName = Column(Unicode(400), nullable=False)
     Category = Column(Unicode(200), nullable=True)
-    MachineSrNo = Column(Unicode(200), nullable=True)
     Model = Column(Unicode(200), nullable=True)
     Make = Column(Unicode(200), nullable=True)
     Type = Column(Unicode(200), nullable=True)

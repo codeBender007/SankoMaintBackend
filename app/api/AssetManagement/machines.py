@@ -41,6 +41,7 @@ from app.schemas.machine import (
     clean_machine_sr_no,
 )
 from app.utils.machine_excel_parser import (
+    get_excel_sheet_names,
     is_no_auxiliary_category,
     parse_machine_excel,
 )
@@ -80,10 +81,7 @@ def _compile_try_cast_int_default(element, compiler, **kw):
 
 
 def _machine_order_clauses():
-    sr_int = TryCastInt(MachineList.MachineSrNo)
     return (
-        case((sr_int.is_(None), 1), else_=0).asc(),
-        sr_int.asc(),
         case((MachineList.Sno.is_(None), 1), else_=0).asc(),
         MachineList.Sno.asc(),
         MachineList.MachineId.asc(),
@@ -158,7 +156,7 @@ def _serialize_machine(
         Sno=machine.Sno,
         MachineName=machine.MachineName,
         Category=machine.Category,
-        MachineSrNo=machine.MachineSrNo,
+        MachineSrNo=None,
         Model=machine.Model,
         Make=machine.Make,
         Type=machine.Type,
@@ -251,27 +249,13 @@ def _norm_sr_key(sr_no: Optional[str]) -> Optional[str]:
     return lower
 
 
-def _register_sr_no(mapping: dict[str, int], sr_no: Optional[str], machine_id: int) -> None:
-    cleaned = clean_machine_sr_no(sr_no)
-    if not cleaned:
-        return
-    lower = cleaned.lower()
-    mapping[lower] = machine_id
-    if lower.isdigit():
-        mapping.setdefault(str(int(lower)), machine_id)
-
-
-def _lookup_sr_no(mapping: dict[str, int], sr_no: Optional[str]) -> Optional[int]:
-    cleaned = clean_machine_sr_no(sr_no)
+def _parse_positive_int(value: Optional[str]) -> Optional[int]:
+    cleaned = clean_machine_sr_no(value)
     if not cleaned:
         return None
-    lower = cleaned.lower()
-    if lower in mapping:
-        return mapping[lower]
-    if lower.isdigit():
-        norm_num = str(int(lower))
-        if norm_num in mapping:
-            return mapping[norm_num]
+    if cleaned.isdigit():
+        num = int(cleaned)
+        return num if num > 0 else None
     return None
 
 
@@ -297,7 +281,7 @@ async def upload_machines_excel(
     duplicate_mode: Literal["skip", "upsert", "nullify_duplicate_serial", "allow"] = Query(
         default="skip",
         description=(
-            "'skip' skips rows matching an existing record (by SerialNo or MainMachine+MachineName+MachineSrNo/Sno); "
+            "'skip' skips rows matching an existing record (by SerialNo or MainMachine+MachineName+Sno); "
             "'upsert' updates matched existing records in place and inserts new ones; "
             "'nullify_duplicate_serial' inserts rows with duplicate SerialNo set to NULL and logs a warning; "
             "'allow' inserts all parsed rows as new records."
@@ -308,88 +292,138 @@ async def upload_machines_excel(
 ) -> ExcelUploadResponse:
     filename = file.filename or ""
     if not filename.lower().endswith((".xlsx", ".xls", ".xlsm")):
+        detail = "Invalid file type. Please upload an Excel file (.xlsx or .xls)."
+        logger.warning("Excel upload rejected (400) for file='%s': %s", filename, detail)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid file type. Please upload an Excel file (.xlsx or .xls).",
+            detail=detail,
         )
 
     file_bytes = await file.read()
     if not file_bytes:
+        detail = "Uploaded Excel file is empty."
+        logger.warning("Excel upload rejected (400) for file='%s': %s", filename, detail)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded Excel file is empty.",
+            detail=detail,
         )
 
+    fallback_sheet_warning: Optional[ExcelUploadRowIssue] = None
     try:
         parsed = parse_machine_excel(
             file_bytes=file_bytes,
             filename=filename,
             requested_sheet=sheet_name,
         )
+        if sheet_name and not parsed.rows and not parsed.errors:
+            auto_parsed = parse_machine_excel(
+                file_bytes=file_bytes,
+                filename=filename,
+                requested_sheet=None,
+            )
+            if auto_parsed.rows or auto_parsed.errors:
+                logger.info(
+                    "Requested sheet '%s' had 0 machine rows; auto-selected sheet '%s' instead.",
+                    sheet_name,
+                    auto_parsed.sheet_name,
+                )
+                fallback_sheet_warning = ExcelUploadRowIssue(
+                    row_number=1,
+                    row_type=None,
+                    reason=(
+                        f"Selected sheet '{sheet_name}' had no machine rows; "
+                        f"automatically parsed sheet '{auto_parsed.sheet_name}' instead."
+                    ),
+                )
+                parsed = auto_parsed
     except ValueError as exc:
+        logger.warning(
+            "Excel upload rejected (400) for file='%s', sheet='%s': %s",
+            filename,
+            sheet_name,
+            exc,
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
     except Exception as exc:
+        detail = f"Unable to parse Excel file: {exc}"
+        logger.warning(
+            "Excel upload rejected (400) for file='%s', sheet='%s': %s",
+            filename,
+            sheet_name,
+            detail,
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unable to parse Excel file: {exc}",
+            detail=detail,
         )
 
     if not parsed.rows and not parsed.errors:
+        available_sheets: list[str] = []
+        try:
+            available_sheets = get_excel_sheet_names(file_bytes, filename)
+        except Exception:
+            pass
+        sheets_info = (
+            f" Available sheets: {', '.join(available_sheets)}."
+            if available_sheets
+            else ""
+        )
+        detail = (
+            f"No machine rows were detected in sheet '{parsed.sheet_name}'.{sheets_info} "
+            "Ensure you uploaded the Machine Master List workbook containing a table header row with 'MACHINE NAME'."
+        )
+        logger.warning(
+            "Excel upload rejected (400) for file='%s', sheet='%s': %s",
+            filename,
+            sheet_name,
+            detail,
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No machine rows were detected in the uploaded Excel sheet.",
+            detail=detail,
         )
 
-    # Pre-load existing MachineList & SubMachineList records for NULL-safe matching & FK lookup
+    # Pre-load existing MachineList & SubMachineList records for Sno-based matching & FK lookup
     existing_main_objs = db.query(MachineList).all()
     main_by_serial: dict[str, MachineList] = {}
-    main_by_name_sr: dict[tuple[str, str, str], MachineList] = {}
-    main_by_name_null_sr_sno: dict[tuple[str, str, int], MachineList] = {}
-    main_by_name_null_sr: dict[tuple[str, str], MachineList] = {}
-    existing_db_sr_by_main: dict[str, dict[str, int]] = {}
+    main_by_name_sno: dict[tuple[str, str, int], MachineList] = {}
+    main_by_name_null_sno: dict[tuple[str, str], MachineList] = {}
+    existing_db_sno_by_main: dict[str, dict[int, int]] = {}
 
     def _index_main_obj(obj: MachineList) -> None:
         if obj.SerialNo and obj.SerialNo.strip():
             main_by_serial[obj.SerialNo.strip().lower()] = obj
         m_key = (obj.MainMachine or "").strip().lower()
         n_key = (obj.MachineName or "").strip().lower()
-        sr_key = _norm_sr_key(obj.MachineSrNo)
         if m_key and n_key:
-            if sr_key is not None:
-                main_by_name_sr[(m_key, n_key, sr_key)] = obj
-            elif obj.Sno is not None:
-                main_by_name_null_sr_sno[(m_key, n_key, obj.Sno)] = obj
+            if obj.Sno is not None:
+                main_by_name_sno[(m_key, n_key, obj.Sno)] = obj
             else:
-                main_by_name_null_sr[(m_key, n_key)] = obj
-        if m_key and sr_key is not None and not is_no_auxiliary_category(obj.MainMachine):
-            _register_sr_no(
-                existing_db_sr_by_main.setdefault(m_key, {}),
-                obj.MachineSrNo,
-                obj.MachineId,
-            )
+                main_by_name_null_sno[(m_key, n_key)] = obj
+        if m_key and obj.Sno is not None and not is_no_auxiliary_category(obj.MainMachine):
+            existing_db_sno_by_main.setdefault(m_key, {})[obj.Sno] = obj.MachineId
 
     for existing_obj in existing_main_objs:
         _index_main_obj(existing_obj)
 
     existing_sub_objs = db.query(SubMachineList).all()
     sub_by_serial: dict[str, SubMachineList] = {}
-    sub_by_identity: dict[tuple[int, str, str, str, Optional[int]], SubMachineList] = {}
+    sub_by_identity: dict[tuple[int, str, str, Optional[int]], SubMachineList] = {}
 
     def _index_sub_obj(obj: SubMachineList) -> None:
         if obj.SerialNo and obj.SerialNo.strip():
             sub_by_serial[obj.SerialNo.strip().lower()] = obj
         s_cat = (obj.SubCategory or "").strip().lower()
         s_name = (obj.MachineName or "").strip().lower()
-        s_sr = _norm_sr_key(obj.MachineSrNo) or ""
-        sub_by_identity[(obj.MachineId, s_cat, s_name, s_sr, obj.Sno)] = obj
+        sub_by_identity[(obj.MachineId, s_cat, s_name, obj.Sno)] = obj
 
     for existing_sub in existing_sub_objs:
         _index_sub_obj(existing_sub)
 
-    block_sr_maps: dict[int, dict[str, int]] = {}
+    block_sno_maps: dict[int, dict[int, int]] = {}
 
     warnings = [
         ExcelUploadRowIssue(
@@ -404,6 +438,10 @@ async def upload_machines_excel(
         )
         for w in parsed.warnings
     ]
+    if fallback_sheet_warning is not None:
+        warnings.insert(0, fallback_sheet_warning)
+
+    # Separate missing-MachineName parse errors from link validation issues handled below
     errors = [
         ExcelUploadRowIssue(
             row_number=e.row_number,
@@ -416,14 +454,15 @@ async def upload_machines_excel(
             reason=e.reason,
         )
         for e in parsed.errors
+        if e.machine_name is None
     ]
 
     inserted_main_count = 0
     inserted_sub_count = 0
     updated_main_count = 0
     updated_sub_count = 0
-    skipped_main_count = sum(1 for e in parsed.errors if e.row_type == "MAIN")
-    skipped_sub_count = sum(1 for e in parsed.errors if e.row_type == "SUB")
+    skipped_main_count = sum(1 for e in errors if e.row_type == "MAIN")
+    skipped_sub_count = sum(1 for e in errors if e.row_type == "SUB")
 
     def _find_matching_main(row) -> tuple[Optional[MachineList], Optional[str]]:
         if row.SerialNo:
@@ -433,28 +472,24 @@ async def upload_machines_excel(
 
         m_key = (row.MainMachine or "").strip().lower()
         n_key = (row.MachineName or "").strip().lower()
-        sr_key = _norm_sr_key(row.MachineSrNo)
 
-        if sr_key is not None:
-            candidate = main_by_name_sr.get((m_key, n_key, sr_key))
-            if candidate is not None and not _serials_conflict(row.SerialNo, candidate.SerialNo):
-                return candidate, "(MainMachine, MachineName, MachineSrNo)"
+        candidate = None
+        if row.Sno is not None:
+            candidate = main_by_name_sno.get((m_key, n_key, row.Sno))
+            reason_label = "(MainMachine, MachineName, Sno)"
         else:
-            # MachineSrNo is NULL (e.g., Utility / Assembly) -> match safely without NULL == NULL SQL traps
-            candidate = None
-            if row.Sno is not None:
-                candidate = main_by_name_null_sr_sno.get((m_key, n_key, row.Sno))
-            if candidate is None and row.Sno is None:
-                candidate = main_by_name_null_sr.get((m_key, n_key))
-            if candidate is not None and not _serials_conflict(row.SerialNo, candidate.SerialNo):
-                return candidate, "(MainMachine, MachineName)"
+            candidate = main_by_name_null_sno.get((m_key, n_key))
+            reason_label = "(MainMachine, MachineName)"
+
+        if candidate is not None and not _serials_conflict(row.SerialNo, candidate.SerialNo):
+            return candidate, reason_label
 
         return None, None
 
     try:
         for row in parsed.rows:
             if row.row_type == "MAIN":
-                block_map = block_sr_maps.setdefault(row.main_block_index, {})
+                block_map = block_sno_maps.setdefault(row.main_block_index, {})
                 serial_value = row.SerialNo
                 matched_main, match_reason = (
                     _find_matching_main(row) if duplicate_mode != "allow" else (None, None)
@@ -462,7 +497,6 @@ async def upload_machines_excel(
 
                 if matched_main is not None:
                     if duplicate_mode == "upsert":
-                        # Avoid unique serial conflict with a different row
                         if (
                             serial_value
                             and serial_value.lower() in main_by_serial
@@ -474,7 +508,6 @@ async def upload_machines_excel(
                         matched_main.Sno = row.Sno
                         matched_main.MachineName = row.MachineName
                         matched_main.Category = row.Category
-                        matched_main.MachineSrNo = row.MachineSrNo
                         matched_main.Model = row.Model
                         matched_main.Make = row.Make
                         matched_main.Type = row.Type
@@ -488,21 +521,20 @@ async def upload_machines_excel(
 
                         updated_main_count += 1
                         _index_main_obj(matched_main)
-                        if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
-                            _register_sr_no(block_map, row.MachineSrNo, matched_main.MachineId)
+                        if row.Sno is not None and not is_no_auxiliary_category(row.MainMachine):
+                            block_map[row.Sno] = matched_main.MachineId
                         continue
 
                     if duplicate_mode == "skip":
                         skipped_main_count += 1
-                        if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
-                            _register_sr_no(block_map, row.MachineSrNo, matched_main.MachineId)
+                        if row.Sno is not None and not is_no_auxiliary_category(row.MainMachine):
+                            block_map[row.Sno] = matched_main.MachineId
                         warnings.append(
                             ExcelUploadRowIssue(
                                 row_number=row.row_number,
                                 row_type="MAIN",
                                 main_machine=row.MainMachine,
                                 machine_name=row.MachineName,
-                                machine_sr_no=row.MachineSrNo,
                                 serial_no=serial_value,
                                 reason=f"Skipped duplicate main machine matched by {match_reason}.",
                             )
@@ -516,7 +548,6 @@ async def upload_machines_excel(
                                 row_type="MAIN",
                                 main_machine=row.MainMachine,
                                 machine_name=row.MachineName,
-                                machine_sr_no=row.MachineSrNo,
                                 serial_no=serial_value,
                                 reason=(
                                     f"Duplicate SerialNo '{serial_value}'; "
@@ -531,7 +562,6 @@ async def upload_machines_excel(
                     Sno=row.Sno,
                     MachineName=row.MachineName,
                     Category=row.Category,
-                    MachineSrNo=row.MachineSrNo,
                     Model=row.Model,
                     Make=row.Make,
                     Type=row.Type,
@@ -546,11 +576,11 @@ async def upload_machines_excel(
 
                 inserted_main_count += 1
                 _index_main_obj(machine)
-                if row.MachineSrNo and not is_no_auxiliary_category(row.MainMachine):
-                    _register_sr_no(block_map, row.MachineSrNo, machine.MachineId)
+                if row.Sno is not None and not is_no_auxiliary_category(row.MainMachine):
+                    block_map[row.Sno] = machine.MachineId
 
             else:
-                # SUB (Auxiliary) row -> only link when category supports auxiliaries and MachineSrNo is non-null
+                # SUB (Auxiliary) row -> link to parent MachineList via Sno (or numeric MachineSrNo fallback)
                 if is_no_auxiliary_category(row.MainMachine):
                     skipped_sub_count += 1
                     reason = (
@@ -571,40 +601,29 @@ async def upload_machines_excel(
                     )
                     continue
 
-                if row.MachineSrNo is None:
-                    skipped_sub_count += 1
-                    reason = (
-                        f"Skipped auxiliary row: blank/NULL MachineSrNo under '{row.MainMachine}'."
-                    )
-                    logger.warning("Excel row %s: %s", row.row_number, reason)
-                    warnings.append(
-                        ExcelUploadRowIssue(
-                            row_number=row.row_number,
-                            row_type="SUB",
-                            main_machine=row.MainMachine,
-                            sub_category=row.SubCategory,
-                            machine_name=row.MachineName,
-                            machine_sr_no=None,
-                            serial_no=row.SerialNo,
-                            reason=reason,
-                        )
-                    )
-                    continue
+                sr_as_sno = _parse_positive_int(row.MachineSrNo)
+                block_map = block_sno_maps.get(row.main_block_index, {})
+                parent_machine_id: Optional[int] = None
 
-                block_map = block_sr_maps.get(row.main_block_index, {})
-                parent_machine_id = _lookup_sr_no(block_map, row.MachineSrNo)
+                if row.Sno is not None:
+                    parent_machine_id = block_map.get(row.Sno)
+                if parent_machine_id is None and sr_as_sno is not None:
+                    parent_machine_id = block_map.get(sr_as_sno)
 
                 if parent_machine_id is None and row.MainMachine:
-                    db_main_map = existing_db_sr_by_main.get(
+                    db_sno_map = existing_db_sno_by_main.get(
                         row.MainMachine.strip().lower(), {}
                     )
-                    parent_machine_id = _lookup_sr_no(db_main_map, row.MachineSrNo)
+                    if row.Sno is not None:
+                        parent_machine_id = db_sno_map.get(row.Sno)
+                    if parent_machine_id is None and sr_as_sno is not None:
+                        parent_machine_id = db_sno_map.get(sr_as_sno)
 
                 if parent_machine_id is None:
                     skipped_sub_count += 1
                     reason = (
                         f"Skipped auxiliary row: no parent machine found matching "
-                        f"MachineSrNo='{row.MachineSrNo}' under '{row.MainMachine}'."
+                        f"Sno='{row.Sno}' under '{row.MainMachine}'."
                     )
                     logger.warning("Excel row %s: %s", row.row_number, reason)
                     warnings.append(
@@ -627,7 +646,6 @@ async def upload_machines_excel(
                     parent_machine_id,
                     sub_category_value.strip().lower(),
                     row.MachineName.strip().lower(),
-                    _norm_sr_key(row.MachineSrNo) or "",
                     row.Sno,
                 )
 
@@ -641,7 +659,7 @@ async def upload_machines_excel(
                         candidate_sub = sub_by_identity[sub_identity_key]
                         if not _serials_conflict(serial_value, candidate_sub.SerialNo):
                             matched_sub = candidate_sub
-                            sub_match_reason = "(MachineId, SubCategory, MachineName, MachineSrNo)"
+                            sub_match_reason = "(MachineId, SubCategory, MachineName, Sno)"
 
                 if matched_sub is not None:
                     if duplicate_mode == "upsert":
@@ -745,11 +763,11 @@ async def upload_machines_excel(
             detail=f"Excel import rolled back due to a database error: {exc}",
         )
 
-    total_parsed = len(parsed.rows) + len(parsed.errors)
+    total_parsed = len(parsed.rows) + len(errors)
     inserted_count = inserted_main_count + inserted_sub_count
     updated_count = updated_main_count + updated_sub_count
     skipped_count = skipped_main_count + skipped_sub_count + sum(
-        1 for e in parsed.errors if e.row_type not in {"MAIN", "SUB"}
+        1 for e in errors if e.row_type not in {"MAIN", "SUB"}
     )
 
     msg_parts = [
@@ -880,7 +898,7 @@ def get_machines_by_main_machine(
 ) -> MachinesByMainResponse:
     """
     Filter 2 API: Machines from dbo.MachineList filtered by MainMachine,
-    ordered by TRY_CAST(MachineSrNo AS INT), Sno.
+    ordered by Sno, MachineId.
     """
     effective_main = (main_machine or mainMachine or "").strip()
     query = db.query(MachineList)
@@ -1028,9 +1046,9 @@ def _query_sub_machines(
                 )
 
             fallback_sr = clean_machine_sr_no(
-                parent_machine.MachineSrNo
-                if parent_machine.MachineSrNo is not None
-                else machine_sr_no
+                machine_sr_no
+                if machine_sr_no is not None
+                else (str(parent_machine.Sno) if parent_machine.Sno is not None else None)
             )
             if fallback_sr is None:
                 return SubMachineListResponse(
@@ -1322,7 +1340,6 @@ def get_machines(
                 MachineList.Model.ilike(pattern),
                 MachineList.Make.ilike(pattern),
                 MachineList.SerialNo.ilike(pattern),
-                MachineList.MachineSrNo.ilike(pattern),
             )
         )
 
@@ -1445,7 +1462,6 @@ def create_machine(
         Sno=payload.Sno,
         MachineName=payload.MachineName,
         Category=payload.Category,
-        MachineSrNo=payload.MachineSrNo,
         Model=payload.Model,
         Make=payload.Make,
         Type=payload.Type,
@@ -1517,7 +1533,7 @@ def create_machine_sub_machine(
         SubCategory=payload.SubCategory,
         Sno=payload.Sno,
         MachineName=payload.MachineName,
-        MachineSrNo=payload.MachineSrNo if payload.MachineSrNo is not None else parent.MachineSrNo,
+        MachineSrNo=payload.MachineSrNo,
         Model=payload.Model,
         Make=payload.Make,
         Type=payload.Type,
@@ -1585,7 +1601,6 @@ def update_machine(
         "Sno",
         "MachineName",
         "Category",
-        "MachineSrNo",
         "Model",
         "Make",
         "Type",

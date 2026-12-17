@@ -600,11 +600,6 @@ class MachineCreate(BaseModel):
         max_length=200,
         validation_alias=AliasChoices("Category", "category"),
     )
-    MachineSrNo: Optional[str] = Field(
-        default=None,
-        max_length=200,
-        validation_alias=AliasChoices("MachineSrNo", "machine_sr_no", "machineSrNo"),
-    )
     Model: Optional[str] = Field(
         default=None,
         max_length=200,
@@ -674,11 +669,6 @@ class MachineCreate(BaseModel):
             raise ValueError("MachineName is required.")
         return cleaned
 
-    @field_validator("MachineSrNo", mode="before")
-    @classmethod
-    def validate_machine_sr_no(cls, value: Any) -> Optional[str]:
-        return clean_machine_sr_no(value, max_length=200)
-
     @field_validator("Category", "Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod
     def validate_optional_strings(cls, value: Any) -> Optional[str]:
@@ -733,11 +723,6 @@ class MachineUpdate(BaseModel):
         default=None,
         max_length=200,
         validation_alias=AliasChoices("Category", "category"),
-    )
-    MachineSrNo: Optional[str] = Field(
-        default=None,
-        max_length=200,
-        validation_alias=AliasChoices("MachineSrNo", "machine_sr_no", "machineSrNo"),
     )
     Model: Optional[str] = Field(
         default=None,
@@ -811,11 +796,6 @@ class MachineUpdate(BaseModel):
         if not cleaned:
             raise ValueError("MachineName cannot be blank.")
         return cleaned
-
-    @field_validator("MachineSrNo", mode="before")
-    @classmethod
-    def validate_machine_sr_no(cls, value: Any) -> Optional[str]:
-        return clean_machine_sr_no(value, max_length=200)
 
     @field_validator("Category", "Model", "Make", "Type", "MaxConnect", mode="before")
     @classmethod

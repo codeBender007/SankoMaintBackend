@@ -474,6 +474,20 @@ def _score_sheet_rows(sheet_title: str, rows_iter: Any, is_active: bool) -> tupl
     return (has_both, total_hits, is_revised, active_bonus)
 
 
+def get_excel_sheet_names(file_bytes: bytes, filename: str) -> list[str]:
+    lower_name = (filename or "").lower()
+    if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx"):
+        if xlrd is None:
+            return []
+        wb = xlrd.open_workbook(file_contents=file_bytes)
+        return list(wb.sheet_names())
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
 def _read_excel_matrix(
     file_bytes: bytes,
     filename: str,
@@ -661,8 +675,8 @@ def parse_machine_excel(
 
         non_empty_texts = [text for _, text in non_empty_pairs]
 
-        # 2. Stop once footer / revision legend / signature block begins
-        if _is_hard_footer_row(non_empty_texts):
+        # 2. Stop once footer / revision legend / signature block begins (only after table started)
+        if col_map and _is_hard_footer_row(non_empty_texts):
             break
 
         # 3. Skip subtotal / load summary rows
@@ -729,13 +743,21 @@ def parse_machine_excel(
                 field_values[field_name] = row_vals[col_idx]
 
         machine_name = clean_optional_str(field_values.get("MachineName"), max_length=400)
-        sno = _parse_sno(row_vals[0]) if row_vals else None
+        sno = (
+            _parse_sno(field_values.get("Sno"))
+            if "Sno" in field_values
+            else (_parse_sno(row_vals[0]) if row_vals else None)
+        )
         category = (
             clean_nullable_field(field_values.get("Category"), max_length=200)
             if current_mode == "MAIN"
             else current_sub_category
         )
-        machine_sr_no = clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
+        machine_sr_no = (
+            clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
+            if current_mode == "SUB"
+            else None
+        )
         model = clean_nullable_field(field_values.get("Model"), max_length=200)
         make = clean_nullable_field(field_values.get("Make"), max_length=200)
         machine_type = clean_nullable_field(field_values.get("Type"), max_length=200)
