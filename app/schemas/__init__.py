@@ -6,6 +6,18 @@ from app.schemas.auth import (
     LogoutResponse,
     RoleSummary,
 )
+from app.schemas.breakdown import (
+    BreakdownAdminUpdate,
+    BreakdownClose,
+    BreakdownCreate,
+    BreakdownDeleteResponse,
+    BreakdownListResponse,
+    BreakdownMutationResponse,
+    BreakdownOut,
+    BreakdownResolve,
+    BreakdownSingleResponse,
+    BreakdownUserRef,
+)
 from app.schemas.machine import (
     ExcelUploadResponse,
     ExcelUploadRowIssue,
@@ -60,6 +72,16 @@ from app.schemas.user import (
 __all__ = [
     "AuthMeResponse",
     "AuthUserProfile",
+    "BreakdownAdminUpdate",
+    "BreakdownClose",
+    "BreakdownCreate",
+    "BreakdownDeleteResponse",
+    "BreakdownListResponse",
+    "BreakdownMutationResponse",
+    "BreakdownOut",
+    "BreakdownResolve",
+    "BreakdownSingleResponse",
+    "BreakdownUserRef",
     "ExcelUploadResponse",
     "ExcelUploadRowIssue",
     "LoginRequest",

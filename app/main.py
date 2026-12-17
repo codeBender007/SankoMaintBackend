@@ -3,6 +3,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.AssetManagement.MachineManagement.breakdownManagement import (
+    router as breakdowns_router,
+)
 from app.api.AssetManagement.machines import router as machines_router
 from app.api.Auth.auth import router as auth_router
 from app.api.RolesAndPermissions.roles import router as roles_router
@@ -49,3 +52,4 @@ app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(roles_router)
 app.include_router(machines_router)
+app.include_router(breakdowns_router)
