@@ -160,6 +160,44 @@ _EMPTY_VALUE_TOKENS = {
 }
 
 
+_KNOWN_MAIN_SECTION_PATTERNS = (
+    re.compile(r"\binjection\s+mould(?:ing)?\b", re.IGNORECASE),
+    re.compile(r"\binjection\s+mold(?:ing)?\b", re.IGNORECASE),
+    re.compile(r"^\s*utilit(?:y|ies)\b", re.IGNORECASE),
+    re.compile(r"^\s*a(?:ss|se)embl(?:y|ies)\b", re.IGNORECASE),
+)
+
+_KNOWN_AUXILIARY_SECTION_PATTERNS = (
+    re.compile(r"\btwin\s+loader\b", re.IGNORECASE),
+    re.compile(r"\b(?:auto|hopper|vacuum)?\s*loader\b", re.IGNORECASE),
+    re.compile(r"\b(?:hot\s+air|hopper(?:\s+air)?|dehumidifying)?\s*dryer\b", re.IGNORECASE),
+    re.compile(r"\bmou?ld\s+tempera(?:tu|u)re\s+controller\b", re.IGNORECASE),
+    re.compile(r"^\s*mtc\b", re.IGNORECASE),
+    re.compile(r"\brobot\b", re.IGNORECASE),
+    re.compile(r"\bgrinder\b", re.IGNORECASE),
+    re.compile(r"\bgranulator\b", re.IGNORECASE),
+    re.compile(r"\bcrusher\b", re.IGNORECASE),
+    re.compile(r"\bdehumidifier\b", re.IGNORECASE),
+    re.compile(r"\bconveyor\b", re.IGNORECASE),
+)
+
+
+def is_known_main_section(section_label: Optional[str]) -> bool:
+    """Return True if the section title represents a top-level main machine category."""
+    if not section_label:
+        return False
+    return any(p.search(section_label) for p in _KNOWN_MAIN_SECTION_PATTERNS)
+
+
+def is_known_auxiliary_section(section_label: Optional[str]) -> bool:
+    """Return True if the section title represents a known auxiliary / sub-machine category."""
+    if not section_label:
+        return False
+    if is_known_main_section(section_label):
+        return False
+    return any(p.search(section_label) for p in _KNOWN_AUXILIARY_SECTION_PATTERNS)
+
+
 def is_no_auxiliary_category(main_machine: Optional[str]) -> bool:
     """Return True for main categories (Utility/Utilities, Assembly) that have no sub-machines."""
     if not main_machine:
@@ -627,16 +665,27 @@ def _detect_section_header(
                 if cleaned_main:
                     return ("MAIN", cleaned_main)
 
-    # Fallback: single-text section banner directly preceding a table header row
-    if len(distinct_texts) == 1 and followed_by_header:
+    # Fallback for sheets without explicit (Main)/(Auxiliary tags (e.g. 'MOULDING' tab)
+    if len(distinct_texts) == 1:
         candidate_label = distinct_texts[0]
         if re.search(r"[A-Za-z]", candidate_label):
-            cleaned_main = clean_optional_str(candidate_label, max_length=300)
-            if cleaned_main:
-                cleaned_main = re.sub(
-                    r"\bASEEMBLY\b", "ASSEMBLY", cleaned_main, flags=re.IGNORECASE
-                )
-                return ("MAIN", cleaned_main)
+            if is_known_main_section(candidate_label) and (followed_by_header or is_merged_banner or non_empty_pairs[0][0] <= 1):
+                cleaned_main = _clean_main_section_name(candidate_label)
+                if cleaned_main:
+                    return ("MAIN", cleaned_main)
+
+            if is_known_auxiliary_section(candidate_label) and (followed_by_header or is_merged_banner or non_empty_pairs[0][0] <= 1):
+                cleaned_sub = _clean_sub_category_name(candidate_label)
+                if cleaned_sub:
+                    return ("SUB", cleaned_sub)
+
+            if followed_by_header:
+                cleaned_main = clean_optional_str(candidate_label, max_length=300)
+                if cleaned_main:
+                    cleaned_main = re.sub(
+                        r"\bASEEMBLY\b", "ASSEMBLY", cleaned_main, flags=re.IGNORECASE
+                    )
+                    return ("MAIN", cleaned_main)
 
     return None
 
@@ -754,7 +803,10 @@ def parse_machine_excel(
             else current_sub_category
         )
         machine_sr_no = (
-            clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
+            (
+                clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
+                or (str(sno) if sno is not None else None)
+            )
             if current_mode == "SUB"
             else None
         )

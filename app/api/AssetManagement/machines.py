@@ -42,6 +42,7 @@ from app.schemas.machine import (
 )
 from app.utils.machine_excel_parser import (
     get_excel_sheet_names,
+    is_known_auxiliary_section,
     is_no_auxiliary_category,
     parse_machine_excel,
 )
@@ -101,13 +102,18 @@ def _sub_machine_order_clauses():
 
 
 def _serialize_sub_machine(sub: SubMachineList) -> SubMachineOut:
+    effective_sr_no = (
+        sub.MachineSrNo
+        if sub.MachineSrNo is not None and str(sub.MachineSrNo).strip() != ""
+        else (str(sub.Sno) if sub.Sno is not None else None)
+    )
     return SubMachineOut(
         SubMachineId=sub.SubMachineId,
         MachineId=sub.MachineId,
         SubCategory=sub.SubCategory,
         Sno=sub.Sno,
         MachineName=sub.MachineName,
-        MachineSrNo=sub.MachineSrNo,
+        MachineSrNo=effective_sr_no,
         Model=sub.Model,
         Make=sub.Make,
         Type=sub.Type,
@@ -150,13 +156,23 @@ def _serialize_machine(
         serialized_subs = []
         count = sub_machine_count if sub_machine_count is not None else 0
 
+    derived_sr_no = (
+        str(machine.Sno)
+        if (
+            machine.Sno is not None
+            and not is_no_auxiliary_category(machine.MainMachine)
+            and not is_known_auxiliary_section(machine.MainMachine)
+        )
+        else None
+    )
+
     return MachineOut(
         MachineId=machine.MachineId,
         MainMachine=machine.MainMachine,
         Sno=machine.Sno,
         MachineName=machine.MachineName,
         Category=machine.Category,
-        MachineSrNo=None,
+        MachineSrNo=derived_sr_no,
         Model=machine.Model,
         Make=machine.Make,
         Type=machine.Type,
@@ -642,6 +658,9 @@ async def upload_machines_excel(
 
                 serial_value = row.SerialNo
                 sub_category_value = row.SubCategory or "AUXILIARY"
+                sub_sr_no = row.MachineSrNo or (
+                    str(row.Sno) if row.Sno is not None else None
+                )
                 sub_identity_key = (
                     parent_machine_id,
                     sub_category_value.strip().lower(),
@@ -674,7 +693,7 @@ async def upload_machines_excel(
                         matched_sub.SubCategory = sub_category_value
                         matched_sub.Sno = row.Sno
                         matched_sub.MachineName = row.MachineName
-                        matched_sub.MachineSrNo = row.MachineSrNo
+                        matched_sub.MachineSrNo = sub_sr_no
                         matched_sub.Model = row.Model
                         matched_sub.Make = row.Make
                         matched_sub.Type = row.Type
@@ -731,7 +750,7 @@ async def upload_machines_excel(
                     SubCategory=sub_category_value,
                     Sno=row.Sno,
                     MachineName=row.MachineName,
-                    MachineSrNo=row.MachineSrNo,
+                    MachineSrNo=sub_sr_no,
                     Model=row.Model,
                     Make=row.Make,
                     Type=row.Type,
@@ -1528,12 +1547,21 @@ def create_machine_sub_machine(
 ) -> SubMachineMutationResponse:
     parent = _get_machine_or_404(db, machine_id)
 
+    default_sr_no = (
+        str(parent.Sno)
+        if (
+            parent.Sno is not None
+            and not is_no_auxiliary_category(parent.MainMachine)
+            and not is_known_auxiliary_section(parent.MainMachine)
+        )
+        else None
+    )
     sub_machine = SubMachineList(
         MachineId=parent.MachineId,
         SubCategory=payload.SubCategory,
         Sno=payload.Sno,
         MachineName=payload.MachineName,
-        MachineSrNo=payload.MachineSrNo,
+        MachineSrNo=payload.MachineSrNo if payload.MachineSrNo is not None else default_sr_no,
         Model=payload.Model,
         Make=payload.Make,
         Type=payload.Type,
