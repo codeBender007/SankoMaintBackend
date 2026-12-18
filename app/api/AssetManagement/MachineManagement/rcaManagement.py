@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import logging
 import math
 import re
 from typing import Optional
@@ -42,9 +43,13 @@ from app.schemas.rca import (
 from app.utils.cloudinary_service import (
     CloudinaryConfigurationError,
     CloudinaryUploadError,
+    decode_base64_image_data_url,
     delete_rca_image,
+    is_base64_image_data_url,
     upload_rca_image,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/rca", tags=["Problem Analysis / RCA (STD/QA/F13)"])
 
@@ -570,6 +575,52 @@ def _replace_child_sections(
             )
 
 
+def _upload_inline_image_if_present(
+    image_data: Optional[str],
+    image_url: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """
+    If payload contains a base64 data URL (in problem_image_data or problem_image_url),
+    decode and upload it to Cloudinary (folder='sanko_rca') and return (secure_url, public_id).
+    Returns (None, None) when no inline base64 image was supplied.
+    """
+    candidate = None
+    if is_base64_image_data_url(image_data):
+        candidate = image_data
+    elif is_base64_image_data_url(image_url):
+        candidate = image_url
+
+    if not candidate:
+        return None, None
+
+    try:
+        image_bytes, filename = decode_base64_image_data_url(
+            candidate, max_bytes=_MAX_IMAGE_BYTES
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+    try:
+        return upload_rca_image(
+            file_bytes=image_bytes,
+            filename=filename,
+            folder="sanko_rca",
+        )
+    except CloudinaryConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except CloudinaryUploadError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+
+
 def _sync_breakdown_status_for_rca(breakdown: MachineBreakdown, rca_status: str) -> None:
     """Keep linked breakdown workflow status aligned when RCA is saved/submitted."""
     if breakdown.status == "Closed":
@@ -646,6 +697,16 @@ def create_rca(
     rca_code = _generate_next_rca_code(db, occurrence_date.year)
     now_dt = datetime.now().replace(microsecond=0)
 
+    uploaded_url, uploaded_public_id = _upload_inline_image_if_present(
+        payload.problem_image_data,
+        payload.problem_image_url,
+    )
+    final_image_url = uploaded_url or (
+        payload.problem_image_url
+        if payload.problem_image_url and not is_base64_image_data_url(payload.problem_image_url)
+        else None
+    )
+
     rca = MachineRCA(
         rca_code=rca_code,
         breakdown_id=breakdown.breakdown_id,
@@ -657,6 +718,8 @@ def create_rca(
         found_at=payload.found_at,
         found_at_other=payload.found_at_other if payload.found_at == "OTHERS" else payload.found_at_other,
         team_members=payload.team_members,
+        problem_image_url=final_image_url,
+        problem_image_public_id=uploaded_public_id,
         effectiveness_month_1=payload.effectiveness_month_1,
         effectiveness_month_2=payload.effectiveness_month_2,
         effectiveness_month_3=payload.effectiveness_month_3,
@@ -687,15 +750,21 @@ def create_rca(
         db.commit()
     except HTTPException:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise
     except IntegrityError as exc:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Unable to save RCA sheet due to a database constraint conflict ({exc.orig}).",
         )
     except Exception as exc:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to save RCA sheet: {exc}",
@@ -1004,6 +1073,16 @@ def update_rca(
                 continue
             setattr(rca, field_name, val)
 
+    uploaded_url, uploaded_public_id = _upload_inline_image_if_present(
+        payload.problem_image_data,
+        payload.problem_image_url,
+    )
+    old_public_id: Optional[str] = None
+    if uploaded_url and uploaded_public_id:
+        old_public_id = rca.problem_image_public_id
+        rca.problem_image_url = uploaded_url
+        rca.problem_image_public_id = uploaded_public_id
+
     rca.updated_at = func.sysdatetime()
 
     try:
@@ -1024,19 +1103,28 @@ def update_rca(
         db.commit()
     except HTTPException:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise
     except IntegrityError as exc:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Unable to update RCA sheet due to a database constraint conflict ({exc.orig}).",
         )
     except Exception as exc:
         db.rollback()
+        if uploaded_public_id:
+            delete_rca_image(uploaded_public_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update RCA sheet: {exc}",
         )
+
+    if old_public_id and old_public_id != uploaded_public_id:
+        delete_rca_image(old_public_id)
 
     loaded = _get_rca_or_404(db, str(rca.rca_id))
     return RCAMutationResponse(

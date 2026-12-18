@@ -447,6 +447,20 @@ def _flatten_problem_analysis_sheet(data: Any) -> Any:
         if rev_rows:
             merged["revisions"] = rev_rows
 
+    # Preserve inline photo data URLs / URLs from ProblemAnalysisSheet (photoLeftUrl / photoRightUrl)
+    if "problem_image_data" not in merged and "problemImageData" not in merged:
+        photo_left = _clean_text(nested.get("photoLeftUrl"))
+        photo_right = _clean_text(nested.get("photoRightUrl"))
+        # Prefer a freshly uploaded base64 data URL (left first, then right)
+        if photo_left and photo_left.lower().startswith("data:image/"):
+            merged["problem_image_data"] = photo_left
+        elif photo_right and photo_right.lower().startswith("data:image/"):
+            merged["problem_image_data"] = photo_right
+        elif photo_left and "problem_image_url" not in merged and "problemImageUrl" not in merged:
+            merged["problem_image_url"] = photo_left
+        elif photo_right and "problem_image_url" not in merged and "problemImageUrl" not in merged:
+            merged["problem_image_url"] = photo_right
+
     return merged
 
 
@@ -490,6 +504,25 @@ class RCACreate(BaseModel):
     team_members: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("team_members", "teamMembers"),
+    )
+    problem_image_data: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "problem_image_data",
+            "problemImageData",
+            "problem_image_base64",
+            "problemImageBase64",
+            "problem_image",
+            "problemImage",
+            "photoLeftUrl",
+            "photo_left_url",
+            "photoRightUrl",
+            "photo_right_url",
+        ),
+    )
+    problem_image_url: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("problem_image_url", "problemImageUrl"),
     )
     effectiveness_month_1: Optional[str] = Field(
         default=None,
@@ -597,6 +630,8 @@ class RCACreate(BaseModel):
 
     @field_validator(
         "team_members",
+        "problem_image_data",
+        "problem_image_url",
         "effectiveness_month_1",
         "effectiveness_month_2",
         "effectiveness_month_3",
@@ -653,6 +688,25 @@ class RCAUpdate(BaseModel):
     team_members: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("team_members", "teamMembers"),
+    )
+    problem_image_data: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "problem_image_data",
+            "problemImageData",
+            "problem_image_base64",
+            "problemImageBase64",
+            "problem_image",
+            "problemImage",
+            "photoLeftUrl",
+            "photo_left_url",
+            "photoRightUrl",
+            "photo_right_url",
+        ),
+    )
+    problem_image_url: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("problem_image_url", "problemImageUrl"),
     )
     effectiveness_month_1: Optional[str] = Field(
         default=None,
@@ -768,6 +822,8 @@ class RCAUpdate(BaseModel):
 
     @field_validator(
         "team_members",
+        "problem_image_data",
+        "problem_image_url",
         "effectiveness_month_1",
         "effectiveness_month_2",
         "effectiveness_month_3",
