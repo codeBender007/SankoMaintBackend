@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     # Business Logic Thresholds
     BREAKDOWN_RCA_THRESHOLD_MINUTES: int = 30
 
+    # Cloudinary Configuration (for RCA problem sketches / photos)
+    CLOUDINARY_CLOUD_NAME: str = ""
+    CLOUDINARY_API_KEY: str = ""
+    CLOUDINARY_API_SECRET: str = ""
+
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE),
         env_file_encoding="utf-8",
