@@ -298,11 +298,13 @@ def _resolve_header_field(raw_value: Any) -> Optional[str]:
 
 def _is_header_row(row_values: list[Any]) -> dict[int, str]:
     mapped: dict[int, str] = {}
+    seen_fields: set[str] = set()
     for col_idx, cell_val in enumerate(row_values):
         field_name = _resolve_header_field(cell_val)
-        if field_name:
+        if field_name and field_name not in seen_fields:
             mapped[col_idx] = field_name
-    if "MachineName" in mapped.values() and len(mapped) >= 3:
+            seen_fields.add(field_name)
+    if "MachineName" in seen_fields and len(mapped) >= 3:
         return mapped
     return {}
 
@@ -530,10 +532,11 @@ def _read_excel_matrix(
     file_bytes: bytes,
     filename: str,
     requested_sheet: Optional[str] = None,
-) -> tuple[str, list[tuple[int, list[Any]]], set[int]]:
-    """Return (sheet_name, [(excel_row_num, row_values), ...], horizontal_merged_rows)."""
+) -> tuple[str, list[tuple[int, list[Any]]], set[int], Optional[str]]:
+    """Return (sheet_name, [(excel_row_num, row_values), ...], horizontal_merged_rows, redirect_note)."""
     lower_name = (filename or "").lower()
     merged_rows: set[int] = set()
+    redirect_note: Optional[str] = None
 
     if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx"):
         if xlrd is None:
@@ -542,19 +545,7 @@ def _read_excel_matrix(
         if wb.nsheets == 0:
             raise ValueError("The uploaded Excel workbook contains no sheets.")
 
-        if requested_sheet:
-            if requested_sheet not in wb.sheet_names():
-                raise ValueError(f"Sheet '{requested_sheet}' not found in workbook.")
-            sheet = wb.sheet_by_name(requested_sheet)
-        else:
-            candidates = [
-                wb.sheet_by_index(i)
-                for i in range(wb.nsheets)
-                if wb.sheet_by_index(i).visibility == 0
-            ]
-            if not candidates:
-                candidates = [wb.sheet_by_index(i) for i in range(wb.nsheets)]
-
+        def _select_best_xls(candidates):
             best_sheet = candidates[0]
             best_score = (-1, -1, -1, -1)
             for idx, candidate in enumerate(candidates):
@@ -566,7 +557,36 @@ def _read_excel_matrix(
                 if score > best_score:
                     best_score = score
                     best_sheet = candidate
-            sheet = best_sheet
+            return best_sheet
+
+        visible_sheets = [
+            wb.sheet_by_index(i)
+            for i in range(wb.nsheets)
+            if wb.sheet_by_index(i).visibility == 0
+        ]
+
+        if requested_sheet:
+            sheet_names = wb.sheet_names()
+            matched_name = next(
+                (n for n in sheet_names if n == requested_sheet),
+                next(
+                    (n for n in sheet_names if n.strip().lower() == requested_sheet.strip().lower()),
+                    None,
+                ),
+            )
+            if matched_name is None:
+                raise ValueError(f"Sheet '{requested_sheet}' not found in workbook.")
+            sheet = wb.sheet_by_name(matched_name)
+            if sheet.visibility != 0 and visible_sheets:
+                best_visible = _select_best_xls(visible_sheets)
+                redirect_note = (
+                    f"Requested sheet '{sheet.name}' is hidden; "
+                    f"automatically parsed visible sheet '{best_visible.name}' instead."
+                )
+                sheet = best_visible
+        else:
+            candidates = visible_sheets if visible_sheets else [wb.sheet_by_index(i) for i in range(wb.nsheets)]
+            sheet = _select_best_xls(candidates)
 
         for rlo, rhi, clo, chi in getattr(sheet, "merged_cells", []):
             if (chi - clo) >= 2:
@@ -588,21 +608,16 @@ def _read_excel_matrix(
                 else:
                     row_vals.append(cell.value)
             rows.append((r_idx + 1, row_vals))
-        return sheet.name, rows, merged_rows
+        return sheet.name, rows, merged_rows, redirect_note
 
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     if not wb.sheetnames:
         raise ValueError("The uploaded Excel workbook contains no sheets.")
 
-    if requested_sheet:
-        if requested_sheet not in wb.sheetnames:
-            raise ValueError(f"Sheet '{requested_sheet}' not found in workbook.")
-        ws = wb[requested_sheet]
-    else:
-        visible = [wb[name] for name in wb.sheetnames if wb[name].sheet_state == "visible"]
-        candidates = visible if visible else [wb[name] for name in wb.sheetnames]
-        active_title = wb.active.title if wb.active is not None else None
+    active_title = wb.active.title if wb.active is not None else None
+    visible_sheets = [wb[name] for name in wb.sheetnames if wb[name].sheet_state == "visible"]
 
+    def _select_best_xlsx(candidates):
         best_ws = candidates[0]
         best_score = (-1, -1, -1, -1)
         for candidate in candidates:
@@ -614,7 +629,29 @@ def _read_excel_matrix(
             if score > best_score:
                 best_score = score
                 best_ws = candidate
-        ws = best_ws
+        return best_ws
+
+    if requested_sheet:
+        matched_name = next(
+            (n for n in wb.sheetnames if n == requested_sheet),
+            next(
+                (n for n in wb.sheetnames if n.strip().lower() == requested_sheet.strip().lower()),
+                None,
+            ),
+        )
+        if matched_name is None:
+            raise ValueError(f"Sheet '{requested_sheet}' not found in workbook.")
+        ws = wb[matched_name]
+        if ws.sheet_state != "visible" and visible_sheets:
+            best_visible = _select_best_xlsx(visible_sheets)
+            redirect_note = (
+                f"Requested sheet '{ws.title}' is hidden ({ws.sheet_state}); "
+                f"automatically parsed visible sheet '{best_visible.title}' instead."
+            )
+            ws = best_visible
+    else:
+        candidates = visible_sheets if visible_sheets else [wb[name] for name in wb.sheetnames]
+        ws = _select_best_xlsx(candidates)
 
     for merged_range in ws.merged_cells.ranges:
         if (merged_range.max_col - merged_range.min_col) >= 1:
@@ -624,7 +661,7 @@ def _read_excel_matrix(
     rows = []
     for r_idx, row_tuple in enumerate(ws.iter_rows(values_only=True), start=1):
         rows.append((r_idx, list(row_tuple)))
-    return ws.title, rows, merged_rows
+    return ws.title, rows, merged_rows, redirect_note
 
 
 def _next_non_empty_row(
@@ -695,13 +732,26 @@ def parse_machine_excel(
     filename: str,
     requested_sheet: Optional[str] = None,
 ) -> ExcelParseResult:
-    sheet_name, raw_rows, merged_rows = _read_excel_matrix(
+    sheet_name, raw_rows, merged_rows, redirect_note = _read_excel_matrix(
         file_bytes=file_bytes,
         filename=filename,
         requested_sheet=requested_sheet,
     )
 
     result = ExcelParseResult(sheet_name=sheet_name)
+    if redirect_note:
+        result.warnings.append(
+            RowParseIssue(
+                row_number=1,
+                row_type=None,
+                main_machine=None,
+                sub_category=None,
+                machine_name=None,
+                machine_sr_no=None,
+                serial_no=None,
+                reason=redirect_note,
+            )
+        )
     current_mode: Literal["MAIN", "SUB"] = "MAIN"
     current_main_machine: Optional[str] = None
     current_sub_category: Optional[str] = None
@@ -802,14 +852,7 @@ def parse_machine_excel(
             if current_mode == "MAIN"
             else current_sub_category
         )
-        machine_sr_no = (
-            (
-                clean_machine_sr_no(field_values.get("MachineSrNo"), max_length=200)
-                or (str(sno) if sno is not None else None)
-            )
-            if current_mode == "SUB"
-            else None
-        )
+        machine_sr_no = None
         model = clean_nullable_field(field_values.get("Model"), max_length=200)
         make = clean_nullable_field(field_values.get("Make"), max_length=200)
         machine_type = clean_nullable_field(field_values.get("Type"), max_length=200)

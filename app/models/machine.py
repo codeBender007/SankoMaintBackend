@@ -56,7 +56,6 @@ class SubMachineList(Base):
     SubCategory = Column(Unicode(300), nullable=False)
     Sno = Column(Integer, nullable=True)
     MachineName = Column(Unicode(400), nullable=False)
-    MachineSrNo = Column(Unicode(200), nullable=True)
     Model = Column(Unicode(200), nullable=True)
     Make = Column(Unicode(200), nullable=True)
     Type = Column(Unicode(200), nullable=True)
