@@ -1286,18 +1286,15 @@ def close_rca(
 
     rca.updated_at = func.sysdatetime()
 
-    # Automatically close the linked MachineBreakdowns record inside the same transaction
+    # Do NOT close the breakdown when Admin closes the RCA — unlock Production Engineer final sign-off instead
     breakdown = (
         db.query(MachineBreakdown)
         .filter(MachineBreakdown.breakdown_id == rca.breakdown_id)
         .first()
     )
-    if breakdown is not None:
-        breakdown.status = "Closed"
-        breakdown.closed_by_user_id = current_user.user_id
-        breakdown.closed_at = closed_at
-        if breakdown.actual_repair_completion_time is None:
-            breakdown.actual_repair_completion_time = breakdown.resolved_at or closed_at
+    if breakdown is not None and breakdown.status != "Closed":
+        if breakdown.status != "Pending Engineer Update":
+            breakdown.status = "Pending Prod Eng Sign-off"
         breakdown.admin_remarks = final_remarks
         breakdown.updated_at = func.sysdatetime()
 
@@ -1307,7 +1304,7 @@ def close_rca(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to close RCA sheet and linked breakdown: {exc}",
+            detail=f"Failed to close RCA sheet: {exc}",
         )
 
     loaded = _get_rca_or_404(db, str(rca.rca_id))
@@ -1315,8 +1312,8 @@ def close_rca(
     return RCAMutationResponse(
         success=True,
         message=(
-            f"RCA sheet '{loaded.rca_code}' approved & closed; "
-            f"linked breakdown '{bd_label}' has been marked Closed."
+            f"RCA sheet '{loaded.rca_code}' approved & closed. "
+            f"Breakdown '{bd_label}' is now ready for Production Engineer final sign-off."
         ),
         rca=_serialize_rca(loaded),
     )

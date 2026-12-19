@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.core.security import get_current_user, require_permission
 from app.models.breakdown import MachineBreakdown
 from app.models.machine import MachineList, SubMachineList
+from app.models.rca import MachineRCA
 from app.models.user import RolePermission, User
 from app.schemas.breakdown import (
     BreakdownAdminUpdate,
@@ -50,6 +51,13 @@ def _is_admin_user(user: User) -> bool:
     return bool(
         user.role
         and (user.role.role_name == "Admin" or bool(user.role.is_protected))
+    )
+
+
+def _is_production_engineer(user: User) -> bool:
+    return bool(
+        user.role
+        and (user.role.role_name or "").strip().lower() == "production engineer"
     )
 
 
@@ -679,7 +687,9 @@ def resolve_breakdown(
     record.downtime_minutes = downtime_minutes
     record.requires_rca = requires_rca
     record.category = "Major" if requires_rca else "Minor"
-    record.status = "Pending Prod Eng Sign-off"
+    # > 30 mins (Major): requires RCA submission & Admin RCA closure before Prod Eng sign-off
+    # <= 30 mins (Minor): unchanged — goes directly to Production Engineer sign-off
+    record.status = "Pending RCA" if requires_rca else "Pending Prod Eng Sign-off"
     record.updated_at = func.sysdatetime()
 
     db.commit()
@@ -688,7 +698,7 @@ def resolve_breakdown(
     if requires_rca:
         msg = (
             f"Breakdown '{loaded.breakdown_code}' repair submitted ({downtime_minutes} mins > 30 mins — "
-            "flagged for RCA). Sent for Production Engineer sign-off."
+            "flagged for RCA). Maintenance Engineer must submit RCA and Admin must close it before Production Engineer sign-off."
         )
     else:
         msg = (
@@ -728,12 +738,13 @@ def close_breakdown(
 
     is_admin = _has_close_permission(db, current_user)
     is_raising_engineer = current_user.user_id == record.raised_by_user_id
+    is_prod_engineer = _is_production_engineer(current_user)
 
-    if not is_admin and not is_raising_engineer:
+    if not is_admin and not is_raising_engineer and not is_prod_engineer:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "Only the Production Engineer who raised this breakdown (or an Admin) "
+                "Only a Production Engineer (or an Admin) "
                 "can close or sign off this breakdown."
             ),
         )
@@ -766,57 +777,49 @@ def close_breakdown(
         downtime_minutes = 0
 
     record.downtime_minutes = downtime_minutes
-    exceeds_30 = downtime_minutes > _RCA_THRESHOLD_MINUTES
+    exceeds_30 = downtime_minutes > _RCA_THRESHOLD_MINUTES or bool(record.requires_rca)
 
-    # Rule: > 30 minutes requires RCA + Admin closure
+    # Rule: > 30 minutes -> RCA must be submitted by Engineer & closed by Admin BEFORE Production Engineer final sign-off closes the breakdown
     if exceeds_30:
         record.requires_rca = True
         record.category = "Major"
 
-        if is_admin:
-            if payload.production_incharge_sig:
-                record.production_incharge_sig = payload.production_incharge_sig
-            if payload.admin_remarks:
-                record.admin_remarks = payload.admin_remarks
-            record.closed_by_user_id = current_user.user_id
-            record.closed_at = close_ts
-            record.actual_repair_completion_time = record.resolved_at or close_ts
-            record.status = "Closed"
-            record.updated_at = func.sysdatetime()
-            db.commit()
-            loaded = _get_breakdown_or_404(db, str(record.breakdown_id))
-            return BreakdownMutationResponse(
-                success=True,
-                message=f"Major breakdown '{loaded.breakdown_code}' ({downtime_minutes} mins) formally closed by Admin.",
-                breakdown=_serialize_breakdown(loaded),
-            )
-
-        # Production Engineer signing off a > 30 min breakdown -> moves to Pending RCA (cannot close directly)
-        if record.status == "Pending Prod Eng Sign-off":
-            record.production_incharge_sig = (
-                payload.production_incharge_sig or current_user.full_name
-            )
-            record.status = "Pending RCA"
-            record.updated_at = func.sysdatetime()
-            db.commit()
-            loaded = _get_breakdown_or_404(db, str(record.breakdown_id))
-            return BreakdownMutationResponse(
-                success=True,
-                message=(
-                    f"Production sign-off saved for '{loaded.breakdown_code}', but downtime was "
-                    f"{downtime_minutes} minutes (> 30 mins). Flagged for RCA (Pending RCA) — "
-                    "Admin approval is required for final closure."
+        linked_rca = (
+            db.query(MachineRCA)
+            .filter(MachineRCA.breakdown_id == record.breakdown_id)
+            .first()
+        )
+        if linked_rca is None or linked_rca.status != "CLOSED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Downtime is {downtime_minutes} minutes (> 30 minutes). "
+                    "The RCA must be submitted by the Maintenance Engineer and closed by an Admin "
+                    "before Production Engineer final sign-off can close this breakdown."
                 ),
-                breakdown=_serialize_breakdown(loaded),
             )
 
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Downtime is {downtime_minutes} minutes (> 30 minutes). "
-                "Direct closure by the Production Engineer is only permitted for breakdowns resolved "
-                "within 30 minutes; RCA submission and Admin closure are required."
+        record.production_incharge_sig = (
+            payload.production_incharge_sig
+            or record.production_incharge_sig
+            or current_user.full_name
+        )
+        if payload.admin_remarks:
+            record.admin_remarks = payload.admin_remarks
+        record.closed_by_user_id = current_user.user_id
+        record.closed_at = close_ts
+        record.actual_repair_completion_time = record.resolved_at or close_ts
+        record.status = "Closed"
+        record.updated_at = func.sysdatetime()
+        db.commit()
+        loaded = _get_breakdown_or_404(db, str(record.breakdown_id))
+        return BreakdownMutationResponse(
+            success=True,
+            message=(
+                f"Major breakdown '{loaded.breakdown_code}' ({downtime_minutes} mins) "
+                "signed off by Production Engineer and formally closed."
             ),
+            breakdown=_serialize_breakdown(loaded),
         )
 
     # Rule: <= 30 minutes -> Direct closure by raising Production Engineer (or Admin)
