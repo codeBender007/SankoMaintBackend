@@ -101,3 +101,9 @@ class MachineBreakdown(Base):
     assigned_engineer_user = relationship("User", foreign_keys=[assigned_engineer_id])
     resolved_by_user = relationship("User", foreign_keys=[resolved_by_user_id])
     closed_by_user = relationship("User", foreign_keys=[closed_by_user_id])
+    spare_parts_used = relationship(
+        "BreakdownSparePartUsed",
+        back_populates="breakdown",
+        cascade="all, delete-orphan",
+        order_by="BreakdownSparePartUsed.usage_id",
+    )

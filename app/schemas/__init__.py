@@ -81,12 +81,16 @@ from app.schemas.role import (
     RoleUpdate,
 )
 from app.schemas.spare_part import (
+    BreakdownSparePartUsedIn,
+    BreakdownSparePartUsedOut,
     SparePartCreate,
     SparePartDeleteResponse,
     SparePartListResponse,
     SparePartMutationResponse,
     SparePartOut,
     SparePartSingleResponse,
+    SparePartTransactionListResponse,
+    SparePartTransactionOut,
     SparePartUpdate,
 )
 from app.schemas.user import (
@@ -113,6 +117,8 @@ __all__ = [
     "BreakdownOut",
     "BreakdownResolve",
     "BreakdownSingleResponse",
+    "BreakdownSparePartUsedIn",
+    "BreakdownSparePartUsedOut",
     "BreakdownUserRef",
     "ExcelUploadResponse",
     "ExcelUploadRowIssue",
@@ -170,6 +176,8 @@ __all__ = [
     "SparePartMutationResponse",
     "SparePartOut",
     "SparePartSingleResponse",
+    "SparePartTransactionListResponse",
+    "SparePartTransactionOut",
     "SparePartUpdate",
     "SubMachineBulkDeleteRequest",
     "SubMachineBulkDeleteResponse",

@@ -4,6 +4,11 @@ from typing import Any, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.spare_part import (
+    BreakdownSparePartUsedIn,
+    BreakdownSparePartUsedOut,
+)
+
 BreakdownPriority = Literal["Critical", "High", "Medium", "Low"]
 BreakdownCategory = Literal["Minor", "Major"]
 BreakdownStatus = Literal[
@@ -196,6 +201,10 @@ class BreakdownCreate(BaseModel):
             "attendedBy", "attended_by", "assignedEngineer", "assigned_engineer"
         ),
     )
+    spare_parts_used: list[BreakdownSparePartUsedIn] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("spare_parts_used", "sparePartsUsed"),
+    )
     assigned_engineer_id: Optional[int] = Field(
         default=None,
         ge=1,
@@ -310,6 +319,10 @@ class BreakdownResolve(BaseModel):
         validation_alias=AliasChoices(
             "attendedBy", "attended_by", "assignedEngineer", "assigned_engineer"
         ),
+    )
+    spare_parts_used: list[BreakdownSparePartUsedIn] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("spare_parts_used", "sparePartsUsed"),
     )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -588,6 +601,10 @@ class BreakdownOut(BaseModel):
     closed_at: Optional[datetime] = None
     closedAt: str
     adminRemarks: str
+
+    # Spare Parts Used during repair
+    spare_parts_used: list[BreakdownSparePartUsedOut] = Field(default_factory=list)
+    sparePartsUsed: list[BreakdownSparePartUsedOut] = Field(default_factory=list)
 
     # Status & Audit
     status: str

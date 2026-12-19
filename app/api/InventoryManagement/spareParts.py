@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import require_permission
-from app.models.spare_part import SparePart
+from app.models.spare_part import SparePart, SparePartTransaction
 from app.models.user import User
 from app.schemas.spare_part import (
     SparePartCreate,
@@ -17,10 +17,14 @@ from app.schemas.spare_part import (
     SparePartMutationResponse,
     SparePartOut,
     SparePartSingleResponse,
+    SparePartTransactionListResponse,
+    SparePartTransactionOut,
     SparePartUpdate,
     compute_spare_part_status,
     normalize_spare_part_status,
+    normalize_transaction_type,
 )
+from app.utils.spare_part_transactions import build_spare_part_transaction
 
 router = APIRouter(prefix="/api/spare-parts", tags=["Inventory - Spare Parts"])
 
@@ -53,6 +57,46 @@ def _serialize_spare_part(item: SparePart) -> SparePartOut:
     )
 
 
+def _serialize_transaction(txn: SparePartTransaction) -> SparePartTransactionOut:
+    display_type = (
+        "Stock In" if txn.transaction_type in {"ADD", "RETURN"} else "Stock Out"
+    )
+    date_label = (
+        txn.transaction_date.strftime("%Y-%m-%d %H:%M")
+        if txn.transaction_date is not None
+        else ""
+    )
+    return SparePartTransactionOut(
+        transaction_id=txn.transaction_id,
+        transaction_code=txn.transaction_code,
+        PartId=txn.PartId,
+        part_name=txn.part_name,
+        transaction_type=txn.transaction_type,
+        quantity=txn.quantity,
+        previous_stock=txn.previous_stock,
+        updated_stock=txn.updated_stock,
+        machine_id=txn.machine_id,
+        machine_name=txn.machine_name,
+        breakdown_id=txn.breakdown_id,
+        issued_to_reference=txn.issued_to_reference,
+        purpose=txn.purpose,
+        transaction_date=txn.transaction_date,
+        updated_by_user_id=txn.updated_by_user_id,
+        updated_by_name=txn.updated_by_name,
+        created_at=txn.created_at,
+        transactionId=txn.transaction_code,
+        partId=txn.PartId,
+        partName=txn.part_name,
+        transactionType=display_type,
+        previousStock=txn.previous_stock,
+        updatedStock=txn.updated_stock,
+        machine=txn.machine_name or "—",
+        party=txn.issued_to_reference or txn.updated_by_name or "—",
+        transactionDate=date_label,
+        updatedBy=txn.updated_by_name or "—",
+    )
+
+
 def _get_spare_part_or_404(db: Session, part_id: int) -> SparePart:
     record = db.query(SparePart).filter(SparePart.PartId == part_id).first()
     if record is None:
@@ -64,7 +108,7 @@ def _get_spare_part_or_404(db: Session, part_id: int) -> SparePart:
 
 
 # ---------------------------------------------------------------------------
-# 1. POST /api/spare-parts — Add Spare Part
+# 1. POST /api/spare-parts — Add Spare Part (+ Initial Stock Transaction Log)
 # ---------------------------------------------------------------------------
 
 
@@ -82,7 +126,7 @@ def _get_spare_part_or_404(db: Session, part_id: int) -> SparePart:
 def create_spare_part(
     payload: SparePartCreate,
     db: Session = Depends(get_db),
-    _: User = Depends(_require_add_spare_parts),
+    current_user: User = Depends(_require_add_spare_parts),
 ) -> SparePartMutationResponse:
     resolved_status = compute_spare_part_status(
         payload.AvailableStock, payload.MinStock
@@ -98,6 +142,23 @@ def create_spare_part(
 
     try:
         db.add(part)
+        db.flush()  # Populate PartId inside the active transaction
+
+        if part.AvailableStock > 0:
+            build_spare_part_transaction(
+                db,
+                part_id=part.PartId,
+                part_name=part.PartName,
+                transaction_type="ADD",
+                quantity=part.AvailableStock,
+                previous_stock=0,
+                updated_stock=part.AvailableStock,
+                issued_to_reference=current_user.full_name,
+                purpose="Initial Stock",
+                updated_by_user_id=current_user.user_id,
+                updated_by_name=current_user.full_name,
+            )
+
         db.commit()
         db.refresh(part)
     except IntegrityError as exc:
@@ -190,7 +251,86 @@ def list_spare_parts(
 
 
 # ---------------------------------------------------------------------------
-# 3. GET /api/spare-parts/{part_id} — Get Single Spare Part
+# 3. GET /api/spare-parts/transactions — Stock Transaction History
+#    (Declared BEFORE /{part_id} so 'transactions' is matched as a static route)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/transactions",
+    response_model=SparePartTransactionListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_spare_part_transactions(
+    search: Optional[str] = Query(default=None),
+    transaction_type: Optional[str] = Query(default=None),
+    part_id: Optional[int] = Query(default=None, ge=1),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_spare_parts),
+) -> SparePartTransactionListResponse:
+    query = db.query(SparePartTransaction)
+
+    if part_id is not None:
+        query = query.filter(SparePartTransaction.PartId == part_id)
+
+    if (
+        transaction_type
+        and transaction_type.strip()
+        and transaction_type.strip().lower() not in {"all", "all types"}
+    ):
+        try:
+            canonical_type = normalize_transaction_type(transaction_type)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            )
+        if canonical_type is not None:
+            query = query.filter(
+                SparePartTransaction.transaction_type == canonical_type
+            )
+
+    if search and search.strip():
+        pattern = f"%{search.strip().lower()}%"
+        query = query.filter(
+            or_(
+                func.lower(SparePartTransaction.transaction_code).like(pattern),
+                func.lower(SparePartTransaction.part_name).like(pattern),
+                func.lower(SparePartTransaction.machine_name).like(pattern),
+                func.lower(SparePartTransaction.issued_to_reference).like(pattern),
+                func.lower(SparePartTransaction.purpose).like(pattern),
+                func.lower(SparePartTransaction.updated_by_name).like(pattern),
+            )
+        )
+
+    total = int(query.count())
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+    offset = (page - 1) * page_size
+
+    rows = (
+        query.order_by(
+            SparePartTransaction.transaction_date.desc(),
+            SparePartTransaction.transaction_id.desc(),
+        )
+        .offset(offset)
+        .limit(page_size)
+        .all()
+    )
+
+    return SparePartTransactionListResponse(
+        success=True,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=[_serialize_transaction(r) for r in rows],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. GET /api/spare-parts/{part_id} — Get Single Spare Part
 # ---------------------------------------------------------------------------
 
 
@@ -212,7 +352,7 @@ def get_spare_part(
 
 
 # ---------------------------------------------------------------------------
-# 4. PUT / PATCH /api/spare-parts/{part_id} — Edit Spare Part
+# 5. PUT / PATCH /api/spare-parts/{part_id} — Edit Spare Part (+ Stock Log)
 # ---------------------------------------------------------------------------
 
 
@@ -230,11 +370,12 @@ def update_spare_part(
     part_id: int,
     payload: SparePartUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(_require_edit_spare_parts),
+    current_user: User = Depends(_require_edit_spare_parts),
 ) -> SparePartMutationResponse:
     part = _get_spare_part_or_404(db, part_id)
     fields_set = payload.model_fields_set
 
+    previous_stock = part.AvailableStock
     eff_available = (
         payload.AvailableStock
         if "AvailableStock" in fields_set and payload.AvailableStock is not None
@@ -267,10 +408,26 @@ def update_spare_part(
     part.MinStock = eff_min
     part.MaxStock = eff_max
     part.Status = compute_spare_part_status(eff_available, eff_min)
-
     part.UpdatedAt = func.sysdatetime()
 
     try:
+        if eff_available != previous_stock:
+            delta = eff_available - previous_stock
+            txn_type = "ADD" if delta > 0 else "DEDUCT"
+            build_spare_part_transaction(
+                db,
+                part_id=part.PartId,
+                part_name=part.PartName,
+                transaction_type=txn_type,
+                quantity=abs(delta),
+                previous_stock=previous_stock,
+                updated_stock=eff_available,
+                issued_to_reference=current_user.full_name,
+                purpose="Stock Addition" if txn_type == "ADD" else "Stock Deduction",
+                updated_by_user_id=current_user.user_id,
+                updated_by_name=current_user.full_name,
+            )
+
         db.commit()
         db.refresh(part)
     except IntegrityError as exc:
@@ -288,7 +445,7 @@ def update_spare_part(
 
 
 # ---------------------------------------------------------------------------
-# 5. DELETE /api/spare-parts/{part_id} — Delete Spare Part
+# 6. DELETE /api/spare-parts/{part_id} — Delete Spare Part
 # ---------------------------------------------------------------------------
 
 

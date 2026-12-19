@@ -6,13 +6,14 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
 from app.core.security import get_current_user, require_permission
 from app.models.breakdown import MachineBreakdown
 from app.models.machine import MachineList, SubMachineList
 from app.models.rca import MachineRCA
+from app.models.spare_part import BreakdownSparePartUsed, SparePart
 from app.models.user import RolePermission, User
 from app.schemas.breakdown import (
     BreakdownAdminUpdate,
@@ -26,10 +27,15 @@ from app.schemas.breakdown import (
     BreakdownSingleResponse,
     BreakdownUserRef,
 )
+from app.schemas.spare_part import (
+    BreakdownSparePartUsedOut,
+    compute_spare_part_status,
+)
 from app.utils.machine_excel_parser import (
     is_known_auxiliary_section,
     is_no_auxiliary_category,
 )
+from app.utils.spare_part_transactions import build_spare_part_transaction
 
 router = APIRouter(prefix="/api/breakdowns", tags=["Machine Breakdowns"])
 
@@ -163,6 +169,23 @@ def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
         item.closed_by_user.full_name if item.closed_by_user else ""
     )
 
+    used_parts_out = [
+        BreakdownSparePartUsedOut(
+            usage_id=u.usage_id,
+            breakdown_id=u.breakdown_id,
+            PartId=u.PartId,
+            partId=u.PartId,
+            partCode=str(u.PartId),
+            PartName=u.spare_part.PartName if u.spare_part else "",
+            partName=u.spare_part.PartName if u.spare_part else "",
+            quantity_used=u.quantity_used,
+            quantityUsed=u.quantity_used,
+            used_by_user_id=u.used_by_user_id,
+            created_at=u.created_at,
+        )
+        for u in sorted(item.spare_parts_used or [], key=lambda x: x.usage_id)
+    ]
+
     return BreakdownOut(
         breakdown_id=item.breakdown_id,
         id=item.breakdown_code,
@@ -213,6 +236,8 @@ def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
         closed_at=item.closed_at,
         closedAt=_format_space_minute(item.closed_at),
         adminRemarks=item.admin_remarks or "",
+        spare_parts_used=used_parts_out,
+        sparePartsUsed=used_parts_out,
         status=item.status,
         created_at=item.created_at,
         updated_at=item.updated_at,
@@ -227,6 +252,9 @@ def _base_breakdown_query(db: Session):
         joinedload(MachineBreakdown.assigned_engineer_user),
         joinedload(MachineBreakdown.resolved_by_user),
         joinedload(MachineBreakdown.closed_by_user),
+        selectinload(MachineBreakdown.spare_parts_used).joinedload(
+            BreakdownSparePartUsed.spare_part
+        ),
     )
 
 
@@ -692,7 +720,85 @@ def resolve_breakdown(
     record.status = "Pending RCA" if requires_rca else "Pending Prod Eng Sign-off"
     record.updated_at = func.sysdatetime()
 
-    db.commit()
+    # Atomically record spare parts used, deduct stock, recalculate status, and log DEDUCT transactions
+    spare_items = [
+        item
+        for item in (payload.spare_parts_used or [])
+        if item.PartId is not None and item.quantity_used is not None
+    ]
+    machine_name_label = record.machine.MachineName if record.machine else None
+
+    try:
+        for item in spare_items:
+            part = (
+                db.query(SparePart)
+                .filter(SparePart.PartId == item.PartId)
+                .first()
+            )
+            if part is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Spare part with PartId {item.PartId} not found.",
+                )
+            if part.AvailableStock < item.quantity_used:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient stock for spare part '{part.PartName}' "
+                        f"(PartId {part.PartId}): requested {item.quantity_used}, "
+                        f"available {part.AvailableStock}."
+                    ),
+                )
+
+            previous_stock = part.AvailableStock
+            updated_stock = previous_stock - item.quantity_used
+            part.AvailableStock = updated_stock
+            part.Status = compute_spare_part_status(updated_stock, part.MinStock)
+            part.UpdatedAt = func.sysdatetime()
+
+            db.add(
+                BreakdownSparePartUsed(
+                    breakdown_id=record.breakdown_id,
+                    PartId=part.PartId,
+                    quantity_used=item.quantity_used,
+                    used_by_user_id=current_user.user_id,
+                )
+            )
+            build_spare_part_transaction(
+                db,
+                part_id=part.PartId,
+                part_name=part.PartName,
+                transaction_type="DEDUCT",
+                quantity=item.quantity_used,
+                previous_stock=previous_stock,
+                updated_stock=updated_stock,
+                machine_id=record.machine_id,
+                machine_name=machine_name_label,
+                breakdown_id=record.breakdown_id,
+                issued_to_reference=record.breakdown_code,
+                purpose="Breakdown Repair",
+                transaction_date=resolved_at,
+                updated_by_user_id=current_user.user_id,
+                updated_by_name=current_user.full_name,
+            )
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to record spare parts usage due to a database constraint ({exc.orig}).",
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete breakdown repair update: {exc}",
+        )
+
     loaded = _get_breakdown_or_404(db, str(record.breakdown_id))
 
     if requires_rca:

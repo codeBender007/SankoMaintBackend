@@ -8,10 +8,15 @@ from app.models.rca import (
     MachineRCARevision,
     MachineRCAWhyAnalysis,
 )
-from app.models.spare_part import SparePart
+from app.models.spare_part import (
+    BreakdownSparePartUsed,
+    SparePart,
+    SparePartTransaction,
+)
 from app.models.user import Permission, Role, RolePermission, User
 
 __all__ = [
+    "BreakdownSparePartUsed",
     "MachineBreakdown",
     "MachineList",
     "MachineRCA",
@@ -24,6 +29,7 @@ __all__ = [
     "Role",
     "RolePermission",
     "SparePart",
+    "SparePartTransaction",
     "SubMachineList",
     "User",
 ]

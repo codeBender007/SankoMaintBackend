@@ -275,3 +275,158 @@ class SparePartDeleteResponse(BaseModel):
     success: bool = True
     message: str
     deletedPartId: int
+
+
+SparePartTransactionType = Literal["ADD", "DEDUCT", "ADJUSTMENT", "RETURN"]
+
+_TXN_TYPE_CANONICAL_MAP: dict[str, SparePartTransactionType] = {
+    "add": "ADD",
+    "stock in": "ADD",
+    "stock_in": "ADD",
+    "in": "ADD",
+    "deduct": "DEDUCT",
+    "stock out": "DEDUCT",
+    "stock_out": "DEDUCT",
+    "out": "DEDUCT",
+    "adjustment": "ADJUSTMENT",
+    "adjust": "ADJUSTMENT",
+    "return": "RETURN",
+}
+
+
+def normalize_transaction_type(value: Any) -> Optional[SparePartTransactionType]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    mapped = _TXN_TYPE_CANONICAL_MAP.get(cleaned.lower())
+    if mapped is None:
+        raise ValueError(
+            "transaction_type must be one of: 'ADD', 'DEDUCT', 'ADJUSTMENT', 'RETURN' (or 'Stock In' / 'Stock Out')."
+        )
+    return mapped
+
+
+class BreakdownSparePartUsedIn(BaseModel):
+    PartId: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("PartId", "part_id", "partId", "partCode", "part_code"),
+    )
+    quantity_used: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("quantity_used", "quantityUsed", "quantity", "qty"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("PartId", mode="before")
+    @classmethod
+    def validate_part_id(cls, value: Any) -> Optional[int]:
+        if value is None or (isinstance(value, str) and value.strip() == ""):
+            return None
+        if isinstance(value, bool):
+            raise ValueError("PartId must be a valid positive integer.")
+        if isinstance(value, int):
+            if value < 1:
+                raise ValueError("PartId must be greater than or equal to 1.")
+            return value
+        text_val = str(value).strip()
+        try:
+            parsed = int(text_val)
+        except ValueError as exc:
+            raise ValueError(f"PartId must be a valid integer, got '{value}'.") from exc
+        if parsed < 1:
+            raise ValueError("PartId must be greater than or equal to 1.")
+        return parsed
+
+    @field_validator("quantity_used", mode="before")
+    @classmethod
+    def validate_quantity_used(cls, value: Any) -> Optional[int]:
+        if value is None or (isinstance(value, str) and value.strip() == ""):
+            return None
+        if isinstance(value, bool):
+            raise ValueError("quantity_used must be a positive integer.")
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError("quantity_used must be a whole integer.")
+            parsed = int(value)
+        else:
+            try:
+                parsed = int(str(value).strip())
+            except ValueError as exc:
+                raise ValueError("quantity_used must be a valid integer.") from exc
+        if parsed < 1:
+            raise ValueError("quantity_used must be greater than 0.")
+        return parsed
+
+    @model_validator(mode="after")
+    def validate_row_completeness(self) -> "BreakdownSparePartUsedIn":
+        # Allow completely empty UI placeholder rows (ignored by endpoint)
+        if self.PartId is None and self.quantity_used is None:
+            return self
+        if self.PartId is None:
+            raise ValueError("PartId is required when quantity_used is provided.")
+        if self.quantity_used is None:
+            raise ValueError("quantity_used is required when PartId is provided.")
+        return self
+
+
+class BreakdownSparePartUsedOut(BaseModel):
+    usage_id: int
+    breakdown_id: int
+    PartId: int
+    partId: int
+    partCode: str
+    PartName: str
+    partName: str
+    quantity_used: int
+    quantityUsed: int
+    used_by_user_id: Optional[int] = None
+    created_at: Optional[datetime] = None
+
+
+class SparePartTransactionOut(BaseModel):
+    # Canonical DB column names
+    transaction_id: int
+    transaction_code: str
+    PartId: int
+    part_name: str
+    transaction_type: SparePartTransactionType
+    quantity: int
+    previous_stock: int
+    updated_stock: int
+    machine_id: Optional[int] = None
+    machine_name: Optional[str] = None
+    breakdown_id: Optional[int] = None
+    issued_to_reference: Optional[str] = None
+    purpose: Optional[str] = None
+    transaction_date: datetime
+    updated_by_user_id: Optional[int] = None
+    updated_by_name: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+    # Frontend Inventory Transaction History display keys
+    transactionId: str
+    partId: int
+    partName: str
+    transactionType: str
+    previousStock: int
+    updatedStock: int
+    machine: str
+    party: str
+    transactionDate: str
+    updatedBy: str
+
+
+class SparePartTransactionListResponse(BaseModel):
+    success: bool = True
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[SparePartTransactionOut] = Field(default_factory=list)
