@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -11,6 +12,7 @@ from app.api.AssetManagement.MachineManagement.rcaManagement import (
 )
 from app.api.AssetManagement.machines import router as machines_router
 from app.api.Auth.auth import router as auth_router
+from app.api.InventoryManagement.spareParts import router as spare_parts_router
 from app.api.RolesAndPermissions.roles import router as roles_router
 from app.api.UserManagement.users import router as users_router
 from app.core.config import settings
@@ -43,11 +45,19 @@ async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse
 async def validation_exception_handler(
     _: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    first_error = exc.errors()[0] if exc.errors() else None
-    message = first_error.get("msg", "Validation error.") if first_error else "Validation error."
+    encoded_errors = jsonable_encoder(
+        exc.errors(),
+        custom_encoder={Exception: lambda exc_obj: str(exc_obj)},
+    )
+    first_error = encoded_errors[0] if encoded_errors else None
+    message = (
+        first_error.get("msg", "Validation error.")
+        if first_error
+        else "Validation error."
+    )
     return JSONResponse(
         status_code=422,
-        content={"success": False, "detail": exc.errors(), "message": message},
+        content={"success": False, "detail": encoded_errors, "message": message},
     )
 
 
@@ -57,3 +67,4 @@ app.include_router(roles_router)
 app.include_router(machines_router)
 app.include_router(breakdowns_router)
 app.include_router(rca_router)
+app.include_router(spare_parts_router)

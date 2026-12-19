@@ -80,6 +80,15 @@ from app.schemas.role import (
     RoleSingleResponse,
     RoleUpdate,
 )
+from app.schemas.spare_part import (
+    SparePartCreate,
+    SparePartDeleteResponse,
+    SparePartListResponse,
+    SparePartMutationResponse,
+    SparePartOut,
+    SparePartSingleResponse,
+    SparePartUpdate,
+)
 from app.schemas.user import (
     UserCreate,
     UserDeleteResponse,
@@ -155,6 +164,13 @@ __all__ = [
     "RoleSingleResponse",
     "RoleUpdate",
     "RoleSummary",
+    "SparePartCreate",
+    "SparePartDeleteResponse",
+    "SparePartListResponse",
+    "SparePartMutationResponse",
+    "SparePartOut",
+    "SparePartSingleResponse",
+    "SparePartUpdate",
     "SubMachineBulkDeleteRequest",
     "SubMachineBulkDeleteResponse",
     "SubMachineCreate",
