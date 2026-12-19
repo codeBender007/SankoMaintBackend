@@ -84,10 +84,8 @@ def create_spare_part(
     db: Session = Depends(get_db),
     _: User = Depends(_require_add_spare_parts),
 ) -> SparePartMutationResponse:
-    resolved_status = (
-        payload.Status
-        if payload.Status is not None
-        else compute_spare_part_status(payload.AvailableStock, payload.MinStock)
+    resolved_status = compute_spare_part_status(
+        payload.AvailableStock, payload.MinStock
     )
 
     part = SparePart(
@@ -265,19 +263,10 @@ def update_spare_part(
     if "PartName" in fields_set and payload.PartName is not None:
         part.PartName = payload.PartName
 
-    stock_changed = (
-        ("AvailableStock" in fields_set and payload.AvailableStock is not None)
-        or ("MinStock" in fields_set and payload.MinStock is not None)
-        or ("MaxStock" in fields_set and payload.MaxStock is not None)
-    )
     part.AvailableStock = eff_available
     part.MinStock = eff_min
     part.MaxStock = eff_max
-
-    if "Status" in fields_set and payload.Status is not None:
-        part.Status = payload.Status
-    elif stock_changed and part.Status not in {"Active", "Inactive"}:
-        part.Status = compute_spare_part_status(eff_available, eff_min)
+    part.Status = compute_spare_part_status(eff_available, eff_min)
 
     part.UpdatedAt = func.sysdatetime()
 

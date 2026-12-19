@@ -5,6 +5,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 SparePartStatus = Literal[
     "In Stock",
+    "Critical",
     "Low Stock",
     "Out of Stock",
     "Active",
@@ -13,10 +14,8 @@ SparePartStatus = Literal[
 
 _STATUS_CANONICAL_MAP: dict[str, SparePartStatus] = {
     "in stock": "In Stock",
+    "critical": "Critical",
     "low stock": "Low Stock",
-    "critical": "Low Stock",
-    "critical stock": "Low Stock",
-    "reorder required": "Low Stock",
     "out of stock": "Out of Stock",
     "active": "Active",
     "inactive": "Inactive",
@@ -24,11 +23,11 @@ _STATUS_CANONICAL_MAP: dict[str, SparePartStatus] = {
 
 
 def compute_spare_part_status(available_stock: int, min_stock: int) -> SparePartStatus:
-    """Derive DB stock status from AvailableStock and MinStock."""
+    """Strictly derive stock status from AvailableStock and MinStock."""
     if available_stock <= 0:
         return "Out of Stock"
     if available_stock <= min_stock:
-        return "Low Stock"
+        return "Critical"
     return "In Stock"
 
 
@@ -41,7 +40,7 @@ def normalize_spare_part_status(value: Any) -> Optional[SparePartStatus]:
     mapped = _STATUS_CANONICAL_MAP.get(cleaned.lower())
     if mapped is None:
         raise ValueError(
-            "Status must be one of: 'In Stock', 'Low Stock', 'Out of Stock', 'Active', 'Inactive'."
+            "Status must be one of: 'In Stock', 'Critical', 'Low Stock', 'Out of Stock', 'Active', 'Inactive'."
         )
     return mapped
 

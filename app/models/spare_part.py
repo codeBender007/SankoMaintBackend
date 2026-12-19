@@ -21,7 +21,7 @@ class SparePart(Base):
             name="CHK_SpareParts_MaxStock",
         ),
         CheckConstraint(
-            "Status IN ('In Stock', 'Low Stock', 'Out of Stock', 'Active', 'Inactive')",
+            "Status IN ('In Stock', 'Critical', 'Low Stock', 'Out of Stock', 'Active', 'Inactive')",
             name="CHK_SpareParts_Status",
         ),
         {"schema": "dbo"},
