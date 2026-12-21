@@ -24,7 +24,7 @@ class MachineRCA(Base):
             name="CHK_MachineRCA_found_at",
         ),
         CheckConstraint(
-            "status IN ('DRAFT', 'PENDING_REVIEW', 'OPEN', 'CLOSED')",
+            "status IN ('DRAFT', 'PENDING_REVIEW', 'OPEN', 'REJECTED', 'CLOSED')",
             name="CHK_MachineRCA_status",
         ),
         {"schema": "dbo"},

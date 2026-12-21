@@ -33,8 +33,10 @@ from app.schemas.rca import (
     RCAListResponse,
     RCAMutationResponse,
     RCAOut,
+    RCARejectRequest,
     RCARevisionOut,
     RCASingleResponse,
+    RCASubmitRequest,
     RCAUpdate,
     RCAUserRef,
     RCAVerifyRequest,
@@ -65,6 +67,7 @@ _STATUS_DISPLAY_MAP = {
     "DRAFT": "Draft",
     "PENDING_REVIEW": "Pending Admin Review",
     "OPEN": "Open",
+    "REJECTED": "Rejected",
     "CLOSED": "Closed",
 }
 
@@ -75,6 +78,7 @@ _STATUS_QUERY_ALIAS_MAP = {
     "pending admin review": "PENDING_REVIEW",
     "pending_admin_review": "PENDING_REVIEW",
     "open": "OPEN",
+    "rejected": "REJECTED",
     "closed": "CLOSED",
 }
 
@@ -437,6 +441,7 @@ def _serialize_rca(item: MachineRCA) -> RCAOut:
         closed_by_user=_serialize_user_ref(item.closed_by_user),
         closed_at=item.closed_at,
         admin_remarks=item.admin_remarks,
+        rejection_reason=item.admin_remarks if item.status == "REJECTED" else None,
         created_at=item.created_at,
         updated_at=item.updated_at,
         breakdown=bd_summary,
@@ -681,15 +686,15 @@ def _upload_inline_image_if_present(
 
 
 def _sync_breakdown_status_for_rca(breakdown: MachineBreakdown, rca_status: str) -> None:
-    """Keep linked breakdown workflow status aligned when RCA is saved/submitted."""
+    """Keep linked breakdown workflow status aligned when RCA is saved, submitted, or rejected."""
     if breakdown.status == "Closed":
         return
     if rca_status == "PENDING_REVIEW":
         if breakdown.status in {"Pending RCA", "Pending Prod Eng Sign-off", "Resolved"}:
             breakdown.status = "Pending Admin Approval"
             breakdown.updated_at = func.sysdatetime()
-    elif rca_status == "DRAFT":
-        if breakdown.status in {"Pending Prod Eng Sign-off", "Resolved"}:
+    elif rca_status in {"DRAFT", "REJECTED"}:
+        if breakdown.status in {"Pending Admin Approval", "Pending Prod Eng Sign-off", "Resolved"}:
             breakdown.status = "Pending RCA"
             breakdown.updated_at = func.sysdatetime()
 
@@ -746,10 +751,13 @@ def create_rca(
             ),
         )
 
-    if payload.status == "CLOSED":
+    if payload.status in {"CLOSED", "REJECTED"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="RCA cannot be created directly as CLOSED. Use the Admin close endpoint after submission.",
+            detail=(
+                f"RCA cannot be created directly as {payload.status}. "
+                "Use the Admin close or reject endpoint after submission."
+            ),
         )
 
     effective_problem_desc = (
@@ -1150,7 +1158,7 @@ def get_rca_detail(
 
 
 # ---------------------------------------------------------------------------
-# 6. Update Draft / Pending RCA Sheet (Header + Transactional Child Sync)
+# 6. Update Draft / Rejected / Pending RCA Sheet (Header + Transactional Child Sync)
 # ---------------------------------------------------------------------------
 
 
@@ -1159,11 +1167,16 @@ def get_rca_detail(
     response_model=RCAMutationResponse,
     status_code=status.HTTP_200_OK,
 )
+@router.patch(
+    "/{rca_identifier}",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
 def update_rca(
     rca_identifier: str,
     payload: RCAUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(_require_submit_rca),
+    current_user: User = Depends(_require_submit_rca),
 ) -> RCAMutationResponse:
     rca = _get_rca_or_404(db, rca_identifier)
 
@@ -1173,12 +1186,16 @@ def update_rca(
             detail=f"RCA sheet '{rca.rca_code}' is closed and cannot be edited.",
         )
 
-    if payload.status == "CLOSED":
+    if payload.status in {"CLOSED", "REJECTED"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot set status to CLOSED via PUT /api/rca/{id}. Use the Admin close endpoint.",
+            detail=(
+                f"Cannot set status to {payload.status} via PUT/PATCH /api/rca/{{id}}. "
+                "Use the Admin close or reject endpoint."
+            ),
         )
 
+    was_rejected = rca.status == "REJECTED"
     fields_set = payload.model_fields_set
     header_fields = (
         "doc_no",
@@ -1204,6 +1221,13 @@ def update_rca(
             if field_name in {"doc_no", "rev_no", "problem_description", "date_of_occurrence", "found_at", "status"} and val is None:
                 continue
             setattr(rca, field_name, val)
+
+    # When resubmitting a rejected RCA to PENDING_REVIEW, refresh prepared metadata
+    if was_rejected and rca.status == "PENDING_REVIEW":
+        rca.prepared_by_user_id = current_user.user_id
+        if not rca.prepared_by_name:
+            rca.prepared_by_name = current_user.full_name
+        rca.prepared_at = datetime.now().replace(microsecond=0)
 
     uploaded_url, uploaded_public_id = _upload_inline_image_if_present(
         payload.problem_image_data,
@@ -1267,6 +1291,80 @@ def update_rca(
 
 
 # ---------------------------------------------------------------------------
+# 6b. Submit / Resubmit Draft or Rejected RCA Sheet (Maintenance Engineer)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{rca_identifier}/submit",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{rca_identifier}/submit",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{rca_identifier}/submit",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def submit_or_resubmit_rca(
+    rca_identifier: str,
+    payload: Optional[RCASubmitRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_submit_rca),
+) -> RCAMutationResponse:
+    rca = _get_rca_or_404(db, rca_identifier)
+
+    if rca.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"RCA sheet '{rca.rca_code}' is already closed and cannot be resubmitted.",
+        )
+
+    if rca.status not in {"DRAFT", "REJECTED"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"RCA sheet '{rca.rca_code}' is currently '{rca.status}'. "
+                "Only DRAFT or REJECTED RCA sheets can be submitted/resubmitted."
+            ),
+        )
+
+    was_rejected = rca.status == "REJECTED"
+    rca.status = "PENDING_REVIEW"
+    rca.prepared_by_user_id = current_user.user_id
+    if payload is not None and payload.prepared_by_name:
+        rca.prepared_by_name = payload.prepared_by_name
+    elif not rca.prepared_by_name:
+        rca.prepared_by_name = current_user.full_name
+    rca.prepared_at = datetime.now().replace(microsecond=0)
+    rca.updated_at = func.sysdatetime()
+
+    if rca.breakdown is not None:
+        _sync_breakdown_status_for_rca(rca.breakdown, rca.status)
+
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to submit RCA sheet: {exc}",
+        )
+
+    loaded = _get_rca_or_404(db, str(rca.rca_id))
+    action_label = "resubmitted for Admin re-verification" if was_rejected else "submitted for Admin review"
+    return RCAMutationResponse(
+        success=True,
+        message=f"RCA sheet '{loaded.rca_code}' {action_label} successfully.",
+        rca=_serialize_rca(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
 # 7. HOD Verification / QA Approval Sign-Off
 # ---------------------------------------------------------------------------
 
@@ -1298,6 +1396,14 @@ def verify_or_approve_rca(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"RCA sheet '{rca.rca_code}' is already closed.",
+        )
+    if rca.status == "REJECTED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"RCA sheet '{rca.rca_code}' is currently REJECTED. "
+                "Wait for the Maintenance Engineer to edit and resubmit it."
+            ),
         )
 
     now_dt = datetime.now().replace(microsecond=0)
@@ -1390,6 +1496,15 @@ def close_rca(
             ),
         )
 
+    if rca.status == "REJECTED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"RCA sheet '{rca.rca_code}' is currently REJECTED. "
+                "The Maintenance Engineer must edit and resubmit it before Admin closure."
+            ),
+        )
+
     closed_at = (
         payload.closed_at.replace(tzinfo=None, microsecond=0)
         if payload.closed_at is not None
@@ -1446,6 +1561,128 @@ def close_rca(
         message=(
             f"RCA sheet '{loaded.rca_code}' approved & closed. "
             f"Breakdown '{bd_label}' is now ready for Production Engineer final sign-off."
+        ),
+        rca=_serialize_rca(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Admin Reject Action (PENDING_REVIEW -> REJECTED; Breakdown -> Pending RCA)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{rca_identifier}/reject",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{rca_identifier}/reject",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{rca_identifier}/reject",
+    response_model=RCAMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def reject_rca(
+    rca_identifier: str,
+    payload: Optional[RCARejectRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> RCAMutationResponse:
+    if not _is_admin_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an Admin can reject an RCA sheet.",
+        )
+
+    rca = _get_rca_or_404(db, rca_identifier)
+
+    if rca.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"RCA sheet '{rca.rca_code}' is already closed and cannot be rejected.",
+        )
+
+    if rca.status == "DRAFT":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"RCA sheet '{rca.rca_code}' is still in DRAFT status. "
+                "Only submitted (PENDING_REVIEW) RCA sheets can be rejected."
+            ),
+        )
+
+    if rca.status == "REJECTED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"RCA sheet '{rca.rca_code}' is already rejected and awaiting Engineer resubmission.",
+        )
+
+    final_remarks = (
+        (payload.admin_remarks if payload is not None else None)
+        or "Rejected by Admin."
+    )
+
+    rca.status = "REJECTED"
+    rca.admin_remarks = final_remarks
+    # Clear prior verification/approval/closure sign-off stamps so resubmission starts fresh
+    rca.verified_by_user_id = None
+    rca.verified_by_name = None
+    rca.verified_at = None
+    rca.approved_by_user_id = None
+    rca.approved_by_name = None
+    rca.approved_at = None
+    rca.closed_by_user_id = None
+    rca.closed_at = None
+    rca.updated_at = func.sysdatetime()
+
+    # Keep linked breakdown open (Pending RCA) — do NOT close the breakdown
+    breakdown = (
+        db.query(MachineBreakdown)
+        .filter(MachineBreakdown.breakdown_id == rca.breakdown_id)
+        .first()
+    )
+    if breakdown is not None and breakdown.status != "Closed":
+        if breakdown.status != "Pending Engineer Update":
+            breakdown.status = "Pending RCA"
+        breakdown.admin_remarks = final_remarks
+        breakdown.updated_at = func.sysdatetime()
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        err_text = str(exc.orig or exc)
+        if "CHK_MachineRCA_status" in err_text or "CHECK constraint" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Database CHECK constraint 'CHK_MachineRCA_status' on dbo.MachineRCA "
+                    "does not yet allow status 'REJECTED'. Please run the ALTER TABLE script "
+                    "to include 'REJECTED' in CHK_MachineRCA_status."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to reject RCA sheet due to a database constraint conflict ({err_text}).",
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to reject RCA sheet: {exc}",
+        )
+
+    loaded = _get_rca_or_404(db, str(rca.rca_id))
+    bd_label = loaded.breakdown.breakdown_code if loaded.breakdown else str(loaded.breakdown_id)
+    return RCAMutationResponse(
+        success=True,
+        message=(
+            f"RCA sheet '{loaded.rca_code}' rejected by Admin. "
+            f"Breakdown '{bd_label}' remains open (Pending RCA) for Maintenance Engineer revision and resubmission."
         ),
         rca=_serialize_rca(loaded),
     )

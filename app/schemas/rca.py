@@ -5,7 +5,7 @@ from typing import Any, Literal, Optional, Union
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 FoundAtType = Literal["INCOMING", "INPROCESS", "FINAL", "CUSTOMER", "OTHERS"]
-RCAStatusType = Literal["DRAFT", "PENDING_REVIEW", "OPEN", "CLOSED"]
+RCAStatusType = Literal["DRAFT", "PENDING_REVIEW", "OPEN", "REJECTED", "CLOSED"]
 WhyAnalysisType = Literal["OCCURRENCE", "OUTFLOW"]
 DocCheckStatusType = Literal["OPEN", "CLOSED", "NA"]
 
@@ -20,7 +20,10 @@ _STATUS_ALIAS_MAP = {
     "pending_admin_review": "PENDING_REVIEW",
     "submitted": "PENDING_REVIEW",
     "submit": "PENDING_REVIEW",
+    "resubmit": "PENDING_REVIEW",
     "open": "OPEN",
+    "rejected": "REJECTED",
+    "reject": "REJECTED",
     "closed": "CLOSED",
 }
 
@@ -126,7 +129,7 @@ def _normalize_rca_status(value: Any, *, default: str = "PENDING_REVIEW") -> str
     key = str(value).strip().lower()
     if key in _STATUS_ALIAS_MAP:
         return _STATUS_ALIAS_MAP[key]
-    raise ValueError("status must be one of: DRAFT, PENDING_REVIEW, OPEN, CLOSED.")
+    raise ValueError("status must be one of: DRAFT, PENDING_REVIEW, OPEN, REJECTED, CLOSED.")
 
 
 def _normalize_doc_status(value: Any) -> str:
@@ -912,6 +915,46 @@ class RCACloseRequest(BaseModel):
         return _clean_text(value, max_length=150)
 
 
+class RCARejectRequest(BaseModel):
+    """Admin Rejection request for a submitted (PENDING_REVIEW) RCA sheet."""
+
+    admin_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "admin_remarks",
+            "adminRemarks",
+            "rejection_reason",
+            "rejectionReason",
+            "remarks",
+            "reason",
+        ),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("admin_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class RCASubmitRequest(BaseModel):
+    """Maintenance Engineer submit / resubmit request (DRAFT or REJECTED -> PENDING_REVIEW)."""
+
+    prepared_by_name: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("prepared_by_name", "preparedByName", "preparedBy"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("prepared_by_name", mode="before")
+    @classmethod
+    def validate_name(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+
 # ---------------------------------------------------------------------------
 # Output / Response Schemas
 # ---------------------------------------------------------------------------
@@ -1042,6 +1085,7 @@ class RCAOut(BaseModel):
     closed_by_user: Optional[RCAUserRef] = None
     closed_at: Optional[datetime] = None
     admin_remarks: Optional[str] = None
+    rejection_reason: Optional[str] = None
 
     created_at: datetime
     updated_at: datetime
