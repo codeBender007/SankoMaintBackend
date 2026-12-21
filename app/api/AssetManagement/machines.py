@@ -1,10 +1,11 @@
+from datetime import date
 import logging
 import math
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import Integer, case, func, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Integer, case, func, or_, text
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.sql.expression import ColumnElement
@@ -21,6 +22,8 @@ from app.schemas.machine import (
     MachineCreate,
     MachineDeleteResponse,
     MachineFilterOptions,
+    MachineHistoryCardItem,
+    MachineHistoryCardResponse,
     MachineListResponse,
     MachineMutationResponse,
     MachineOut,
@@ -1593,6 +1596,138 @@ def create_machine_sub_machine(
         success=True,
         message=f"Sub-machine '{sub_machine.MachineName}' created successfully.",
         sub_machine=_serialize_sub_machine(sub_machine),
+    )
+
+
+def _build_history_card_machine_name_no(machine: MachineList) -> str:
+    serial = (machine.SerialNo or "").strip()
+    if serial:
+        suffix = serial
+    elif machine.Sno is not None:
+        suffix = f"SR No: {machine.Sno}"
+    else:
+        suffix = str(machine.MachineId)
+    return f"{machine.MachineName} / {suffix}"
+
+
+@router.get(
+    "/{machine_id}/history-card",
+    response_model=MachineHistoryCardResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_machine_history_card(
+    machine_id: int,
+    sub_machine_id: Optional[int] = Query(default=None, ge=1),
+    subMachineId: Optional[int] = Query(default=None, ge=1),
+    from_date: Optional[date] = Query(default=None),
+    fromDate: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    toDate: Optional[date] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    sort_order: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_view_machines),
+) -> MachineHistoryCardResponse:
+    """Read-only Machine History Card (STD/MNT/F07) backed by dbo.vw_MachineHistoryCard."""
+    machine = _get_machine_or_404(db, machine_id)
+
+    effective_sub_id = sub_machine_id if sub_machine_id is not None else subMachineId
+    effective_from = from_date if from_date is not None else fromDate
+    effective_to = to_date if to_date is not None else toDate
+
+    dialect_name = db.bind.dialect.name if db.bind is not None else "mssql"
+    view_ref = "dbo.vw_MachineHistoryCard" if dialect_name == "mssql" else "vw_MachineHistoryCard"
+
+    where_clauses = ["MachineId = :machine_id"]
+    params: dict = {"machine_id": machine.MachineId}
+
+    if effective_sub_id is not None:
+        where_clauses.append("SubMachineId = :sub_machine_id")
+        params["sub_machine_id"] = effective_sub_id
+
+    if effective_from is not None:
+        where_clauses.append("history_date >= :from_date")
+        params["from_date"] = effective_from
+
+    if effective_to is not None:
+        where_clauses.append("history_date <= :to_date")
+        params["to_date"] = effective_to
+
+    if search and search.strip():
+        where_clauses.append(
+            "("
+            "LOWER(COALESCE(problem, '')) LIKE :search "
+            "OR LOWER(COALESCE(corrective_action, '')) LIKE :search "
+            "OR LOWER(COALESCE(root_cause, '')) LIKE :search "
+            "OR LOWER(COALESCE(preventive_action, '')) LIKE :search "
+            "OR LOWER(COALESCE(spare_used, '')) LIKE :search "
+            "OR LOWER(COALESCE(reported_by, '')) LIKE :search "
+            "OR LOWER(COALESCE(attended_by, '')) LIKE :search "
+            "OR LOWER(COALESCE(breakdown_code, '')) LIKE :search "
+            "OR LOWER(COALESCE(rca_code, '')) LIKE :search"
+            ")"
+        )
+        params["search"] = f"%{search.strip().lower()}%"
+
+    where_sql = " AND ".join(where_clauses)
+    order_dir = "DESC" if sort_order == "desc" else "ASC"
+    offset = (page - 1) * page_size
+
+    count_sql = f"SELECT COUNT(*) FROM {view_ref} WHERE {where_sql}"
+    if dialect_name == "mssql":
+        data_sql = (
+            f"SELECT * FROM {view_ref} WHERE {where_sql} "
+            f"ORDER BY s_no {order_dir} "
+            f"OFFSET :offset ROWS FETCH NEXT :page_size ROWS ONLY"
+        )
+    else:
+        data_sql = (
+            f"SELECT * FROM {view_ref} WHERE {where_sql} "
+            f"ORDER BY s_no {order_dir} "
+            f"LIMIT :page_size OFFSET :offset"
+        )
+
+    try:
+        total = int(db.execute(text(count_sql), params).scalar() or 0)
+        page_params = {**params, "offset": offset, "page_size": page_size}
+        rows = db.execute(text(data_sql), page_params).mappings().all()
+    except (ProgrammingError, OperationalError) as exc:
+        err_text = str(exc).lower()
+        if "vw_machinehistorycard" in err_text and (
+            "invalid object name" in err_text or "no such table" in err_text
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "SQL view 'dbo.vw_MachineHistoryCard' was not found in the database. "
+                    "Please execute the CREATE OR ALTER VIEW dbo.vw_MachineHistoryCard script in SankoMainDB first."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to query Machine History Card view: {exc}",
+        )
+
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+    items = [MachineHistoryCardItem(**dict(row)) for row in rows]
+
+    return MachineHistoryCardResponse(
+        success=True,
+        format_no="STD/MNT/F07",
+        revision_no="00",
+        revision_date="2018-11-18",
+        MachineId=machine.MachineId,
+        MainMachine=machine.MainMachine,
+        MachineName=machine.MachineName,
+        MachineSerialNo=machine.SerialNo,
+        machine_name_no=_build_history_card_machine_name_no(machine),
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=items,
     )
 
 

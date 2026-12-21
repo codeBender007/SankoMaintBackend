@@ -948,3 +948,60 @@ class ExcelUploadResponse(BaseModel):
     detected_sub_categories: list[str] = Field(default_factory=list)
     warnings: list[ExcelUploadRowIssue] = Field(default_factory=list)
     errors: list[ExcelUploadRowIssue] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Machine History Card (STD/MNT/F07) Read-Only Schemas
+# ---------------------------------------------------------------------------
+
+
+class MachineHistoryCardItem(BaseModel):
+    s_no: int
+    breakdown_id: int
+    breakdown_code: str
+    MachineId: int
+    SubMachineId: Optional[int] = None
+    MainMachine: Optional[str] = None
+    MachineName: str
+    MachineSerialNo: Optional[str] = None
+    SubMachineName: Optional[str] = None
+    SubCategory: Optional[str] = None
+    machine_name_no: str
+    format_no: str = "STD/MNT/F07"
+    revision_no: str = "00"
+    revision_date: Optional[date] = None
+    history_date: Optional[date] = None
+    history_date_formatted: Optional[str] = None
+    problem: Optional[str] = None
+    corrective_action: Optional[str] = None
+    root_cause: Optional[str] = None
+    preventive_action: Optional[str] = None
+    spare_used: str = ""
+    reported_by: Optional[str] = None
+    attended_by: Optional[str] = None
+    downtime_minutes: Optional[int] = None
+    breakdown_category: Optional[str] = None
+    breakdown_status: Optional[str] = None
+    rca_id: Optional[int] = None
+    rca_code: Optional[str] = None
+    rca_status: Optional[str] = None
+    raised_at: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
+    closed_at: Optional[datetime] = None
+
+
+class MachineHistoryCardResponse(BaseModel):
+    success: bool = True
+    format_no: str = "STD/MNT/F07"
+    revision_no: str = "00"
+    revision_date: str = "2018-11-18"
+    MachineId: int
+    MainMachine: Optional[str] = None
+    MachineName: str
+    MachineSerialNo: Optional[str] = None
+    machine_name_no: str
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[MachineHistoryCardItem] = Field(default_factory=list)
