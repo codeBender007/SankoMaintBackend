@@ -59,6 +59,7 @@ class MachineBreakdown(Base):
     # Stage 2: Resolve / Repair Update (Maintenance Engineer)
     corrective_action = Column(UnicodeText, nullable=True)
     root_cause = Column(UnicodeText, nullable=True)
+    preventiveAction = Column("preventiveAction", UnicodeText, nullable=True)
     maintenance_remarks = Column(UnicodeText, nullable=True)
     handover_at = Column(DateTime, nullable=True)
     machineStartTime = Column("machineStartTime", DateTime, nullable=True)

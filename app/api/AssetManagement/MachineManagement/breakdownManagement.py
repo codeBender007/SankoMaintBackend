@@ -298,6 +298,8 @@ def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
         assignedEngineerUser=_serialize_user_ref(item.assigned_engineer_user),
         correctiveAction=item.corrective_action or "",
         rootCause=item.root_cause,
+        preventiveAction=item.preventiveAction,
+        preventive_action=item.preventiveAction,
         maintenanceRemarks=item.maintenance_remarks,
         handoverDateTime=_format_space_minute(item.handover_at or item.resolved_at),
         handover_at=item.handover_at,
@@ -536,6 +538,7 @@ def raise_breakdown(
             if payload.machineStartTime is not None
             else None
         ),
+        preventiveAction=payload.preventiveAction,
         category="Minor",
         requires_rca=False,
         status="Pending Engineer Update",
@@ -792,6 +795,8 @@ def resolve_breakdown(
     record.corrective_action = payload.corrective_action
     if payload.root_cause is not None:
         record.root_cause = payload.root_cause
+    if payload.preventiveAction is not None:
+        record.preventiveAction = payload.preventiveAction
     if payload.maintenance_remarks is not None:
         record.maintenance_remarks = payload.maintenance_remarks
 
@@ -1013,6 +1018,8 @@ def close_breakdown(
         )
         if payload.admin_remarks:
             record.admin_remarks = payload.admin_remarks
+        if payload.preventiveAction is not None:
+            record.preventiveAction = payload.preventiveAction
         if payload.machineStartTime is not None:
             record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
         record.closed_by_user_id = current_user.user_id
@@ -1039,6 +1046,8 @@ def close_breakdown(
     )
     if payload.admin_remarks:
         record.admin_remarks = payload.admin_remarks
+    if payload.preventiveAction is not None:
+        record.preventiveAction = payload.preventiveAction
     if payload.machineStartTime is not None:
         record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
     record.requires_rca = False
@@ -1123,6 +1132,7 @@ def admin_update_breakdown(
         "complain_by",
         "corrective_action",
         "root_cause",
+        "preventiveAction",
         "maintenance_remarks",
         "maintenance_incharge_sig",
         "production_incharge_sig",

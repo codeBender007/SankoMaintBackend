@@ -214,6 +214,10 @@ class BreakdownCreate(BaseModel):
         default=None,
         validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
     )
+    preventiveAction: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("preventiveAction", "preventive_action"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -263,6 +267,11 @@ class BreakdownCreate(BaseModel):
     def validate_names(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=150)
 
+    @field_validator("preventiveAction", mode="before")
+    @classmethod
+    def validate_preventive_action(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
     @field_validator("priority", mode="before")
     @classmethod
     def validate_priority(cls, value: Any) -> str:
@@ -292,6 +301,10 @@ class BreakdownResolve(BaseModel):
     root_cause: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("rootCause", "root_cause"),
+    )
+    preventiveAction: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("preventiveAction", "preventive_action"),
     )
     maintenance_remarks: Optional[str] = Field(
         default=None,
@@ -350,7 +363,7 @@ class BreakdownResolve(BaseModel):
             raise ValueError("correctiveAction is required.")
         return cleaned
 
-    @field_validator("root_cause", "maintenance_remarks", mode="before")
+    @field_validator("root_cause", "preventiveAction", "maintenance_remarks", mode="before")
     @classmethod
     def validate_optional_texts(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
@@ -388,6 +401,10 @@ class BreakdownClose(BaseModel):
         default=None,
         validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
     )
+    preventiveAction: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("preventiveAction", "preventive_action"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -396,7 +413,7 @@ class BreakdownClose(BaseModel):
     def validate_prod_sig(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=150)
 
-    @field_validator("admin_remarks", mode="before")
+    @field_validator("admin_remarks", "preventiveAction", mode="before")
     @classmethod
     def validate_remarks(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
@@ -472,6 +489,10 @@ class BreakdownAdminUpdate(BaseModel):
         default=None,
         validation_alias=AliasChoices("rootCause", "root_cause"),
     )
+    preventiveAction: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("preventiveAction", "preventive_action"),
+    )
     maintenance_remarks: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -539,7 +560,7 @@ class BreakdownAdminUpdate(BaseModel):
     def validate_datetimes(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)
 
-    @field_validator("problem_description", "corrective_action", "root_cause", "maintenance_remarks", "admin_remarks", mode="before")
+    @field_validator("problem_description", "corrective_action", "root_cause", "preventiveAction", "maintenance_remarks", "admin_remarks", mode="before")
     @classmethod
     def validate_texts(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
@@ -603,6 +624,8 @@ class BreakdownOut(BaseModel):
     # Stage 2: Maintenance Engineer Resolution
     correctiveAction: str
     rootCause: Optional[str] = None
+    preventiveAction: Optional[str] = None
+    preventive_action: Optional[str] = None
     maintenanceRemarks: Optional[str] = None
     handoverDateTime: str
     handover_at: Optional[datetime] = None
