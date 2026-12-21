@@ -210,6 +210,10 @@ class BreakdownCreate(BaseModel):
         ge=1,
         validation_alias=AliasChoices("assignedEngineerId", "assigned_engineer_id"),
     )
+    machineStartTime: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -236,7 +240,7 @@ class BreakdownCreate(BaseModel):
     def validate_time(cls, value: Any) -> Optional[str]:
         return _parse_optional_time_str(value)
 
-    @field_validator("raised_at", mode="before")
+    @field_validator("raised_at", "machineStartTime", mode="before")
     @classmethod
     def validate_raised_at(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)
@@ -301,10 +305,16 @@ class BreakdownResolve(BaseModel):
             "handoverDateTime",
             "handover_date_time",
             "handover_at",
+            "machineHandoverTime",
+            "machine_handover_time",
             "resolvedAt",
             "resolved_at",
             "actualRepairCompletionTime",
         ),
+    )
+    machineStartTime: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
     )
     maintenance_incharge_sig: Optional[str] = Field(
         default=None,
@@ -340,7 +350,7 @@ class BreakdownResolve(BaseModel):
     def validate_optional_texts(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
 
-    @field_validator("resolved_at", mode="before")
+    @field_validator("resolved_at", "machineStartTime", mode="before")
     @classmethod
     def validate_resolved_at(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)
@@ -369,6 +379,10 @@ class BreakdownClose(BaseModel):
         default=None,
         validation_alias=AliasChoices("closedAt", "closed_at"),
     )
+    machineStartTime: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -382,7 +396,7 @@ class BreakdownClose(BaseModel):
     def validate_remarks(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
 
-    @field_validator("closed_at", mode="before")
+    @field_validator("closed_at", "machineStartTime", mode="before")
     @classmethod
     def validate_closed_at(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)
@@ -465,9 +479,15 @@ class BreakdownAdminUpdate(BaseModel):
             "handoverDateTime",
             "handover_date_time",
             "handover_at",
+            "machineHandoverTime",
+            "machine_handover_time",
             "resolvedAt",
             "resolved_at",
         ),
+    )
+    machineStartTime: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("machineStartTime", "machine_start_time"),
     )
     maintenance_incharge_sig: Optional[str] = Field(
         default=None,
@@ -509,7 +529,7 @@ class BreakdownAdminUpdate(BaseModel):
     def validate_time(cls, value: Any) -> Optional[str]:
         return _parse_optional_time_str(value)
 
-    @field_validator("raised_at", "handover_at", mode="before")
+    @field_validator("raised_at", "handover_at", "machineStartTime", mode="before")
     @classmethod
     def validate_datetimes(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)
@@ -580,6 +600,10 @@ class BreakdownOut(BaseModel):
     rootCause: Optional[str] = None
     maintenanceRemarks: Optional[str] = None
     handoverDateTime: str
+    handover_at: Optional[datetime] = None
+    machineHandoverTime: Optional[datetime] = None
+    machineStartTime: Optional[datetime] = None
+    machine_start_time: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
     resolved_by_user_id: Optional[int] = None
     resolvedByUser: Optional[BreakdownUserRef] = None

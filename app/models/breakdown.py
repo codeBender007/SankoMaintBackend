@@ -61,6 +61,7 @@ class MachineBreakdown(Base):
     root_cause = Column(UnicodeText, nullable=True)
     maintenance_remarks = Column(UnicodeText, nullable=True)
     handover_at = Column(DateTime, nullable=True)
+    machineStartTime = Column("machineStartTime", DateTime, nullable=True)
     resolved_at = Column(DateTime, nullable=True)
     resolved_by_user_id = Column(
         Integer,

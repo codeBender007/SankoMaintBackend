@@ -217,6 +217,10 @@ def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
         rootCause=item.root_cause,
         maintenanceRemarks=item.maintenance_remarks,
         handoverDateTime=_format_space_minute(item.handover_at or item.resolved_at),
+        handover_at=item.handover_at,
+        machineHandoverTime=item.handover_at,
+        machineStartTime=item.machineStartTime,
+        machine_start_time=item.machineStartTime,
         resolved_at=item.resolved_at,
         resolved_by_user_id=item.resolved_by_user_id,
         resolvedByUser=_serialize_user_ref(item.resolved_by_user),
@@ -447,6 +451,11 @@ def raise_breakdown(
         raised_by_user_id=current_user.user_id,
         attended_by=attended_by_name,
         assigned_engineer_id=assigned_eng_id,
+        machineStartTime=(
+            payload.machineStartTime.replace(microsecond=0)
+            if payload.machineStartTime is not None
+            else None
+        ),
         category="Major" if initial_requires_rca else "Minor",
         requires_rca=initial_requires_rca,
         status="Pending Engineer Update",
@@ -699,6 +708,8 @@ def resolve_breakdown(
 
     record.handover_at = resolved_at
     record.resolved_at = resolved_at
+    if payload.machineStartTime is not None:
+        record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
     record.resolved_by_user_id = current_user.user_id
     record.maintenance_incharge_sig = (
         payload.maintenance_incharge_sig or current_user.full_name
@@ -912,6 +923,8 @@ def close_breakdown(
         )
         if payload.admin_remarks:
             record.admin_remarks = payload.admin_remarks
+        if payload.machineStartTime is not None:
+            record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
         record.closed_by_user_id = current_user.user_id
         record.closed_at = close_ts
         record.actual_repair_completion_time = record.resolved_at or close_ts
@@ -936,6 +949,8 @@ def close_breakdown(
     )
     if payload.admin_remarks:
         record.admin_remarks = payload.admin_remarks
+    if payload.machineStartTime is not None:
+        record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
     record.requires_rca = False
     record.category = "Minor"
     record.closed_by_user_id = current_user.user_id
@@ -1038,6 +1053,13 @@ def admin_update_breakdown(
             else None
         )
         record.resolved_at = record.handover_at
+
+    if "machineStartTime" in fields_set:
+        record.machineStartTime = (
+            payload.machineStartTime.replace(microsecond=0)
+            if payload.machineStartTime is not None
+            else None
+        )
 
     if record.resolved_at is not None and record.raised_at is not None:
         if record.resolved_at < record.raised_at:
