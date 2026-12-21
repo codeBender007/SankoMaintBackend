@@ -131,6 +131,90 @@ def _compute_minutes(start_dt: datetime, end_dt: datetime) -> int:
     return max(0, int(round(diff_seconds / 60.0)))
 
 
+def _compute_handover_downtime(
+    raised_at: Optional[datetime], handover_at: Optional[datetime]
+) -> Optional[int]:
+    """Compute breakdown downtime strictly from Engineer's handover_at - raised_at."""
+    if raised_at is None or handover_at is None:
+        return None
+    if handover_at < raised_at:
+        return None
+    return _compute_minutes(raised_at, handover_at)
+
+
+def _generate_next_rca_code(db: Session, year: int) -> str:
+    prefix = f"RCA-{year}-"
+    existing_codes = (
+        db.query(MachineRCA.rca_code)
+        .filter(MachineRCA.rca_code.like(f"{prefix}%"))
+        .all()
+    )
+    max_seq = 0
+    for (code,) in existing_codes:
+        if not code:
+            continue
+        match = _CODE_SEQ_RE.search(code)
+        if match:
+            seq = int(match.group(1))
+            if seq > max_seq:
+                max_seq = seq
+    return f"{prefix}{max_seq + 1:03d}"
+
+
+def _sync_auto_rca_for_breakdown(
+    db: Session,
+    record: MachineBreakdown,
+    acting_user: User,
+    requires_rca: bool,
+) -> Optional[MachineRCA]:
+    """
+    Trigger/auto-create a DRAFT MachineRCA sheet strictly when
+    (handover_at - raised_at) > 30 minutes, auto-populated from
+    breakdown.problem_description and breakdown.raised_at.
+    If <= 30 minutes, do not create an RCA sheet (and remove any auto-draft).
+    """
+    existing = (
+        db.query(MachineRCA)
+        .filter(MachineRCA.breakdown_id == record.breakdown_id)
+        .first()
+    )
+    if requires_rca:
+        occurrence_date = (
+            record.raised_at.date()
+            if record.raised_at is not None
+            else (record.breakdown_date or date.today())
+        )
+        problem_desc = (record.problem_description or "").strip() or (
+            f"Breakdown {record.breakdown_code}"
+        )
+        if existing is None:
+            rca = MachineRCA(
+                rca_code=_generate_next_rca_code(db, occurrence_date.year),
+                breakdown_id=record.breakdown_id,
+                doc_no="STD/QA/F13",
+                rev_no="01",
+                problem_description=problem_desc,
+                date_of_occurrence=occurrence_date,
+                found_at="INPROCESS",
+                status="DRAFT",
+                prepared_by_user_id=acting_user.user_id,
+                prepared_by_name=acting_user.full_name,
+                prepared_at=datetime.now().replace(microsecond=0),
+            )
+            db.add(rca)
+            return rca
+        if existing.status == "DRAFT":
+            if not (existing.problem_description or "").strip():
+                existing.problem_description = problem_desc
+            existing.date_of_occurrence = occurrence_date
+            existing.updated_at = func.sysdatetime()
+        return existing
+
+    if existing is not None and existing.status == "DRAFT":
+        db.delete(existing)
+    return None
+
+
 def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
     machine = item.machine
     sub_machine = item.sub_machine
@@ -148,17 +232,16 @@ def _serialize_breakdown(item: MachineBreakdown) -> BreakdownOut:
     time_str = item.raised_at.strftime("%H:%M") if item.raised_at else "00:00"
     start_iso = _format_iso_minute(item.raised_at)
 
-    # Effective downtime: stored value once resolved/closed, else live elapsed minutes
-    effective_downtime = item.downtime_minutes
-    if effective_downtime is None and item.raised_at is not None:
-        end_ref = item.resolved_at or item.handover_at or item.closed_at
-        if end_ref is not None and end_ref >= item.raised_at:
-            effective_downtime = _compute_minutes(item.raised_at, end_ref)
-
-    requires_rca = bool(item.requires_rca) or (
-        effective_downtime is not None and effective_downtime > _RCA_THRESHOLD_MINUTES
-    )
-    category = "Major" if (item.category == "Major" or requires_rca) else "Minor"
+    # Strictly derive downtime & RCA eligibility from Engineer's handover_at - raised_at
+    handover_downtime = _compute_handover_downtime(item.raised_at, item.handover_at)
+    if handover_downtime is not None:
+        effective_downtime = handover_downtime
+        requires_rca = handover_downtime > _RCA_THRESHOLD_MINUTES
+        category = "Major" if requires_rca else "Minor"
+    else:
+        effective_downtime = None
+        requires_rca = False
+        category = "Minor"
 
     attended_by_str = item.attended_by or (
         item.assigned_engineer_user.full_name
@@ -434,10 +517,7 @@ def raise_breakdown(
     )
     complain_by = payload.complain_by or current_user.full_name
 
-    # Initial elapsed check (in case a backdated start time is already > 30 mins old)
-    initial_elapsed = _compute_minutes(raised_at, now_dt) if now_dt > raised_at else 0
-    initial_requires_rca = initial_elapsed > _RCA_THRESHOLD_MINUTES
-
+    # RCA eligibility is determined strictly after Engineer submits handover_at
     record = MachineBreakdown(
         breakdown_code=breakdown_code,
         machine_id=machine.MachineId,
@@ -456,8 +536,8 @@ def raise_breakdown(
             if payload.machineStartTime is not None
             else None
         ),
-        category="Major" if initial_requires_rca else "Minor",
-        requires_rca=initial_requires_rca,
+        category="Minor",
+        requires_rca=False,
         status="Pending Engineer Update",
     )
 
@@ -686,18 +766,27 @@ def resolve_breakdown(
             detail=f"Breakdown '{record.breakdown_code}' is already closed.",
         )
 
+    # Engineer's Handover Time strictly governs downtime & the 30-minute RCA rule
+    if payload.handover_at is not None:
+        handover_at = payload.handover_at.replace(microsecond=0)
+    elif payload.resolved_at is not None:
+        handover_at = payload.resolved_at.replace(microsecond=0)
+    else:
+        handover_at = datetime.now().replace(microsecond=0)
+
     resolved_at = (
         payload.resolved_at.replace(microsecond=0)
         if payload.resolved_at is not None
-        else datetime.now().replace(microsecond=0)
+        else handover_at
     )
-    if record.raised_at is not None and resolved_at < record.raised_at:
+
+    if record.raised_at is not None and handover_at < record.raised_at:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Resolution/handover timestamp cannot be earlier than the breakdown raised timestamp.",
+            detail="Handover timestamp cannot be earlier than the breakdown raised timestamp.",
         )
 
-    downtime_minutes = _compute_minutes(record.raised_at, resolved_at)
+    downtime_minutes = _compute_minutes(record.raised_at, handover_at)
     requires_rca = downtime_minutes > _RCA_THRESHOLD_MINUTES
 
     record.corrective_action = payload.corrective_action
@@ -706,7 +795,7 @@ def resolve_breakdown(
     if payload.maintenance_remarks is not None:
         record.maintenance_remarks = payload.maintenance_remarks
 
-    record.handover_at = resolved_at
+    record.handover_at = handover_at
     record.resolved_at = resolved_at
     if payload.machineStartTime is not None:
         record.machineStartTime = payload.machineStartTime.replace(microsecond=0)
@@ -788,10 +877,12 @@ def resolve_breakdown(
                 breakdown_id=record.breakdown_id,
                 issued_to_reference=record.breakdown_code,
                 purpose="Breakdown Repair",
-                transaction_date=resolved_at,
+                transaction_date=handover_at,
                 updated_by_user_id=current_user.user_id,
                 updated_by_name=current_user.full_name,
             )
+
+        _sync_auto_rca_for_breakdown(db, record, current_user, requires_rca)
 
         db.commit()
     except HTTPException:
@@ -872,7 +963,7 @@ def close_breakdown(
             detail=f"Breakdown '{record.breakdown_code}' is already closed.",
         )
 
-    if record.resolved_at is None and not is_admin:
+    if record.handover_at is None and record.resolved_at is None and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Breakdown must be resolved by a Maintenance Engineer before closing.",
@@ -884,17 +975,16 @@ def close_breakdown(
         else datetime.now().replace(microsecond=0)
     )
 
-    if record.downtime_minutes is not None:
+    handover_downtime = _compute_handover_downtime(record.raised_at, record.handover_at)
+    if handover_downtime is not None:
+        downtime_minutes = handover_downtime
+    elif record.downtime_minutes is not None:
         downtime_minutes = record.downtime_minutes
-    elif record.resolved_at is not None and record.raised_at is not None:
-        downtime_minutes = _compute_minutes(record.raised_at, record.resolved_at)
-    elif record.raised_at is not None:
-        downtime_minutes = _compute_minutes(record.raised_at, close_ts)
     else:
         downtime_minutes = 0
 
     record.downtime_minutes = downtime_minutes
-    exceeds_30 = downtime_minutes > _RCA_THRESHOLD_MINUTES or bool(record.requires_rca)
+    exceeds_30 = downtime_minutes > _RCA_THRESHOLD_MINUTES
 
     # Rule: > 30 minutes -> RCA must be submitted by Engineer & closed by Admin BEFORE Production Engineer final sign-off closes the breakdown
     if exceeds_30:
@@ -985,7 +1075,7 @@ def admin_update_breakdown(
     breakdown_identifier: str,
     payload: BreakdownAdminUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(_require_close_breakdowns),
+    current_user: User = Depends(_require_close_breakdowns),
 ) -> BreakdownMutationResponse:
     record = _get_breakdown_or_404(db, breakdown_identifier)
     fields_set = payload.model_fields_set
@@ -1061,16 +1151,22 @@ def admin_update_breakdown(
             else None
         )
 
-    if record.resolved_at is not None and record.raised_at is not None:
-        if record.resolved_at < record.raised_at:
+    if record.handover_at is not None and record.raised_at is not None:
+        if record.handover_at < record.raised_at:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Handover/resolution time cannot be earlier than breakdown raised time.",
+                detail="Handover time cannot be earlier than breakdown raised time.",
             )
-        mins = _compute_minutes(record.raised_at, record.resolved_at)
+        mins = _compute_minutes(record.raised_at, record.handover_at)
         record.downtime_minutes = mins
         record.requires_rca = mins > _RCA_THRESHOLD_MINUTES
         record.category = "Major" if record.requires_rca else "Minor"
+        _sync_auto_rca_for_breakdown(db, record, current_user, record.requires_rca)
+    elif "handover_at" in fields_set and record.handover_at is None:
+        record.downtime_minutes = None
+        record.requires_rca = False
+        record.category = "Minor"
+        _sync_auto_rca_for_breakdown(db, record, current_user, False)
 
     record.updated_at = func.sysdatetime()
     db.commit()

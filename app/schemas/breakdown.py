@@ -299,7 +299,7 @@ class BreakdownResolve(BaseModel):
             "maintenanceRemarks", "maintenance_remarks", "remarks"
         ),
     )
-    resolved_at: Optional[datetime] = Field(
+    handover_at: Optional[datetime] = Field(
         default=None,
         validation_alias=AliasChoices(
             "handoverDateTime",
@@ -307,6 +307,11 @@ class BreakdownResolve(BaseModel):
             "handover_at",
             "machineHandoverTime",
             "machine_handover_time",
+        ),
+    )
+    resolved_at: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices(
             "resolvedAt",
             "resolved_at",
             "actualRepairCompletionTime",
@@ -350,7 +355,7 @@ class BreakdownResolve(BaseModel):
     def validate_optional_texts(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
 
-    @field_validator("resolved_at", "machineStartTime", mode="before")
+    @field_validator("handover_at", "resolved_at", "machineStartTime", mode="before")
     @classmethod
     def validate_resolved_at(cls, value: Any) -> Optional[datetime]:
         return _parse_optional_datetime(value)

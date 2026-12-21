@@ -57,6 +57,7 @@ _require_view_rca = require_permission("breakdowns.view")
 _require_submit_rca = require_permission("breakdowns.submit_rca")
 
 _CODE_SEQ_RE = re.compile(r"(\d+)$")
+_RCA_THRESHOLD_MINUTES = 30
 _ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -128,8 +129,52 @@ def _format_ddmmyyyy(d: Optional[date]) -> str:
     return d.strftime("%d.%m.%Y") if d else ""
 
 
+def _compute_handover_downtime_minutes(breakdown: Optional[MachineBreakdown]) -> Optional[int]:
+    if breakdown is None or breakdown.raised_at is None or breakdown.handover_at is None:
+        return None
+    if breakdown.handover_at < breakdown.raised_at:
+        return None
+    diff_seconds = (breakdown.handover_at - breakdown.raised_at).total_seconds()
+    return max(0, int(round(diff_seconds / 60.0)))
+
+
+def _is_breakdown_rca_eligible(breakdown: Optional[MachineBreakdown]) -> bool:
+    """RCA sheet is eligible strictly when Engineer's (handover_at - raised_at) > 30 min."""
+    downtime_mins = _compute_handover_downtime_minutes(breakdown)
+    if downtime_mins is None:
+        return False
+    return downtime_mins > _RCA_THRESHOLD_MINUTES
+
+
+def _resolve_effective_rca_fields(item: MachineRCA):
+    """
+    Resolve effective problem_description and date_of_occurrence from the linked breakdown:
+    - problem_description: falls back to breakdown.problem_description if empty/null in MachineRCA
+    - date_of_occurrence: populated directly from breakdown.raised_at (TIME cell)
+    """
+    bd = item.breakdown
+    bd_problem = (bd.problem_description or "").strip() if bd is not None else ""
+    effective_problem_description = (item.problem_description or "").strip() or bd_problem
+
+    if bd is not None and bd.raised_at is not None:
+        effective_date_of_occurrence = bd.raised_at
+        sheet_date_of_occurrence = bd.raised_at.strftime("%Y-%m-%d %H:%M")
+    else:
+        effective_date_of_occurrence = item.date_of_occurrence
+        sheet_date_of_occurrence = (
+            item.date_of_occurrence.isoformat() if item.date_of_occurrence else ""
+        )
+
+    return (
+        effective_problem_description,
+        effective_date_of_occurrence,
+        sheet_date_of_occurrence,
+    )
+
+
 def _build_problem_analysis_sheet(item: MachineRCA) -> dict:
     """Build a ProblemAnalysisSheet.jsx-compatible payload from normalized RCA tables."""
+    effective_problem_description, _, sheet_date_of_occurrence = _resolve_effective_rca_fields(item)
     found_at_flags = {
         "INCOMING": item.found_at == "INCOMING",
         "INPROCESS": item.found_at == "INPROCESS",
@@ -221,8 +266,8 @@ def _build_problem_analysis_sheet(item: MachineRCA) -> dict:
         "docNo": item.doc_no,
         "revNo": item.rev_no,
         "revDate": _format_ddmmyyyy(item.rev_date),
-        "problemDescription": item.problem_description or "",
-        "dateOfOccurrence": item.date_of_occurrence.isoformat() if item.date_of_occurrence else "",
+        "problemDescription": effective_problem_description,
+        "dateOfOccurrence": sheet_date_of_occurrence,
         "teamMembers": item.team_members or "",
         "foundAt": found_at_flags,
         "foundAtOther": item.found_at_other or "",
@@ -252,8 +297,21 @@ def _build_problem_analysis_sheet(item: MachineRCA) -> dict:
 
 def _serialize_rca(item: MachineRCA) -> RCAOut:
     bd = item.breakdown
+    (
+        effective_problem_description,
+        effective_date_of_occurrence,
+        _,
+    ) = _resolve_effective_rca_fields(item)
+
     bd_summary: Optional[RCABreakdownSummary] = None
     if bd is not None:
+        handover_mins = _compute_handover_downtime_minutes(bd)
+        effective_downtime = handover_mins if handover_mins is not None else bd.downtime_minutes
+        effective_requires_rca = (
+            handover_mins > _RCA_THRESHOLD_MINUTES
+            if handover_mins is not None
+            else False
+        )
         bd_summary = RCABreakdownSummary(
             breakdown_id=bd.breakdown_id,
             breakdown_code=bd.breakdown_code,
@@ -265,10 +323,11 @@ def _serialize_rca(item: MachineRCA) -> RCAOut:
             sub_category=bd.sub_machine.SubCategory if bd.sub_machine else None,
             breakdown_date=bd.breakdown_date,
             raised_at=bd.raised_at,
+            handover_at=bd.handover_at,
             resolved_at=bd.resolved_at,
-            downtime_minutes=bd.downtime_minutes,
-            category=bd.category,
-            requires_rca=bool(bd.requires_rca),
+            downtime_minutes=effective_downtime,
+            category="Major" if effective_requires_rca else "Minor",
+            requires_rca=effective_requires_rca,
             status=bd.status,
             problem_description=bd.problem_description or "",
             complain_by=bd.complain_by or "",
@@ -348,8 +407,8 @@ def _serialize_rca(item: MachineRCA) -> RCAOut:
         doc_no=item.doc_no,
         rev_no=item.rev_no,
         rev_date=item.rev_date,
-        problem_description=item.problem_description,
-        date_of_occurrence=item.date_of_occurrence,
+        problem_description=effective_problem_description,
+        date_of_occurrence=effective_date_of_occurrence,
         found_at=item.found_at,
         found_at_other=item.found_at_other,
         team_members=item.team_members,
@@ -658,12 +717,12 @@ def create_rca(
 ) -> RCAMutationResponse:
     breakdown = _resolve_breakdown_or_404(db, payload.breakdown_id)
 
-    if not bool(breakdown.requires_rca):
+    if not _is_breakdown_rca_eligible(breakdown):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 f"Breakdown '{breakdown.breakdown_code}' does not require RCA "
-                "(requires_rca = 0 / downtime <= 30 minutes)."
+                "(Engineer handover time is missing or handover_at - raised_at <= 30 minutes)."
             ),
         )
 
@@ -674,15 +733,15 @@ def create_rca(
         )
 
     existing_rca = (
-        db.query(MachineRCA.rca_id, MachineRCA.rca_code)
+        _base_rca_query(db)
         .filter(MachineRCA.breakdown_id == breakdown.breakdown_id)
         .first()
     )
-    if existing_rca is not None:
+    if existing_rca is not None and existing_rca.status != "DRAFT":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                f"An RCA sheet ('{existing_rca[1]}') already exists for breakdown "
+                f"An RCA sheet ('{existing_rca.rca_code}') already exists for breakdown "
                 f"'{breakdown.breakdown_code}'."
             ),
         )
@@ -693,8 +752,21 @@ def create_rca(
             detail="RCA cannot be created directly as CLOSED. Use the Admin close endpoint after submission.",
         )
 
-    occurrence_date = payload.date_of_occurrence or breakdown.breakdown_date or date.today()
-    rca_code = _generate_next_rca_code(db, occurrence_date.year)
+    effective_problem_desc = (
+        (payload.problem_description or "").strip()
+        or (breakdown.problem_description or "").strip()
+    )
+    if not effective_problem_desc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="problem_description is required.",
+        )
+
+    occurrence_date = (
+        breakdown.raised_at.date()
+        if breakdown.raised_at is not None
+        else (payload.date_of_occurrence or breakdown.breakdown_date or date.today())
+    )
     now_dt = datetime.now().replace(microsecond=0)
 
     uploaded_url, uploaded_public_id = _upload_inline_image_if_present(
@@ -707,34 +779,68 @@ def create_rca(
         else None
     )
 
-    rca = MachineRCA(
-        rca_code=rca_code,
-        breakdown_id=breakdown.breakdown_id,
-        doc_no=payload.doc_no,
-        rev_no=payload.rev_no,
-        rev_date=payload.rev_date,
-        problem_description=payload.problem_description,
-        date_of_occurrence=occurrence_date,
-        found_at=payload.found_at,
-        found_at_other=payload.found_at_other if payload.found_at == "OTHERS" else payload.found_at_other,
-        team_members=payload.team_members,
-        problem_image_url=final_image_url,
-        problem_image_public_id=uploaded_public_id,
-        effectiveness_month_1=payload.effectiveness_month_1,
-        effectiveness_month_2=payload.effectiveness_month_2,
-        effectiveness_month_3=payload.effectiveness_month_3,
-        horizontal_deployment=payload.horizontal_deployment,
-        status=payload.status,
-        prepared_by_user_id=current_user.user_id,
-        prepared_by_name=payload.prepared_by_name or current_user.full_name,
-        prepared_at=now_dt,
-        verified_by_name=payload.verified_by_name,
-        approved_by_name=payload.approved_by_name,
-    )
+    old_public_id: Optional[str] = None
+    if existing_rca is not None:
+        # Seamless upgrade of an auto-created DRAFT RCA when caller uses POST /api/rca
+        rca = existing_rca
+        rca.doc_no = payload.doc_no
+        rca.rev_no = payload.rev_no
+        rca.rev_date = payload.rev_date
+        rca.problem_description = effective_problem_desc
+        rca.date_of_occurrence = occurrence_date
+        rca.found_at = payload.found_at
+        rca.found_at_other = payload.found_at_other
+        rca.team_members = payload.team_members
+        if uploaded_url and uploaded_public_id:
+            old_public_id = rca.problem_image_public_id
+            rca.problem_image_url = uploaded_url
+            rca.problem_image_public_id = uploaded_public_id
+        elif final_image_url:
+            rca.problem_image_url = final_image_url
+        rca.effectiveness_month_1 = payload.effectiveness_month_1
+        rca.effectiveness_month_2 = payload.effectiveness_month_2
+        rca.effectiveness_month_3 = payload.effectiveness_month_3
+        rca.horizontal_deployment = payload.horizontal_deployment
+        rca.status = payload.status
+        rca.prepared_by_user_id = current_user.user_id
+        rca.prepared_by_name = payload.prepared_by_name or current_user.full_name
+        rca.prepared_at = now_dt
+        rca.verified_by_name = payload.verified_by_name
+        rca.approved_by_name = payload.approved_by_name
+        rca.updated_at = func.sysdatetime()
+        is_existing_draft = True
+    else:
+        rca_code = _generate_next_rca_code(db, occurrence_date.year)
+        rca = MachineRCA(
+            rca_code=rca_code,
+            breakdown_id=breakdown.breakdown_id,
+            doc_no=payload.doc_no,
+            rev_no=payload.rev_no,
+            rev_date=payload.rev_date,
+            problem_description=effective_problem_desc,
+            date_of_occurrence=occurrence_date,
+            found_at=payload.found_at,
+            found_at_other=payload.found_at_other,
+            team_members=payload.team_members,
+            problem_image_url=final_image_url,
+            problem_image_public_id=uploaded_public_id,
+            effectiveness_month_1=payload.effectiveness_month_1,
+            effectiveness_month_2=payload.effectiveness_month_2,
+            effectiveness_month_3=payload.effectiveness_month_3,
+            horizontal_deployment=payload.horizontal_deployment,
+            status=payload.status,
+            prepared_by_user_id=current_user.user_id,
+            prepared_by_name=payload.prepared_by_name or current_user.full_name,
+            prepared_at=now_dt,
+            verified_by_name=payload.verified_by_name,
+            approved_by_name=payload.approved_by_name,
+        )
+        is_existing_draft = False
 
     try:
-        db.add(rca)
-        db.flush()  # Populate rca_id inside the single transaction
+        if not is_existing_draft:
+            db.add(rca)
+            db.flush()  # Populate rca_id inside the single transaction
 
         _replace_child_sections(
             db,
@@ -744,7 +850,7 @@ def create_rca(
             capa_actions=payload.capa_actions,
             document_checks=payload.document_checks,
             revisions=payload.revisions,
-            replace_existing=False,
+            replace_existing=is_existing_draft,
         )
         _sync_breakdown_status_for_rca(breakdown, rca.status)
         db.commit()
@@ -769,6 +875,9 @@ def create_rca(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to save RCA sheet: {exc}",
         )
+
+    if old_public_id and old_public_id != uploaded_public_id:
+        delete_rca_image(old_public_id)
 
     loaded = _get_rca_or_404(db, str(rca.rca_id))
     action_label = "saved as draft" if loaded.status == "DRAFT" else "submitted for Admin review"
@@ -902,7 +1011,19 @@ def list_rca_sheets(
     db: Session = Depends(get_db),
     _: User = Depends(_require_view_rca),
 ) -> RCAListResponse:
-    query = _base_rca_query(db)
+    # Only show RCA sheets for breakdowns with handover_at submitted and requires_rca = True (> 30 min)
+    query = (
+        _base_rca_query(db)
+        .join(MachineRCA.breakdown)
+        .filter(
+            MachineBreakdown.requires_rca == True,
+            MachineBreakdown.handover_at.isnot(None),
+            or_(
+                MachineBreakdown.downtime_minutes > _RCA_THRESHOLD_MINUTES,
+                MachineBreakdown.downtime_minutes.is_(None),
+            ),
+        )
+    )
 
     if status_filter and status_filter.strip() and status_filter.strip().lower() not in {"all", "all status"}:
         normalized_status = _STATUS_QUERY_ALIAS_MAP.get(
@@ -916,7 +1037,7 @@ def list_rca_sheets(
         if bd_cleaned.isdigit():
             query = query.filter(MachineRCA.breakdown_id == int(bd_cleaned))
         else:
-            query = query.join(MachineRCA.breakdown).filter(
+            query = query.filter(
                 func.lower(MachineBreakdown.breakdown_code) == bd_cleaned.lower()
             )
 
@@ -933,31 +1054,26 @@ def list_rca_sheets(
 
     if search and search.strip():
         term = f"%{search.strip().lower()}%"
-        query = (
-            query.outerjoin(MachineRCA.breakdown)
-            .outerjoin(MachineBreakdown.machine)
-            .filter(
-                or_(
-                    func.lower(MachineRCA.rca_code).like(term),
-                    func.lower(MachineRCA.problem_description).like(term),
-                    func.lower(MachineRCA.team_members).like(term),
-                    func.lower(MachineRCA.prepared_by_name).like(term),
-                    func.lower(MachineBreakdown.breakdown_code).like(term),
-                    func.lower(MachineList.MachineName).like(term),
-                )
+        query = query.outerjoin(MachineBreakdown.machine).filter(
+            or_(
+                func.lower(MachineRCA.rca_code).like(term),
+                func.lower(MachineRCA.problem_description).like(term),
+                func.lower(MachineRCA.team_members).like(term),
+                func.lower(MachineRCA.prepared_by_name).like(term),
+                func.lower(MachineBreakdown.breakdown_code).like(term),
+                func.lower(MachineList.MachineName).like(term),
             )
         )
 
-    total = int(query.count())
+    all_candidate_rows = (
+        query.order_by(MachineRCA.created_at.desc(), MachineRCA.rca_id.desc()).all()
+    )
+    eligible_rows = [r for r in all_candidate_rows if _is_breakdown_rca_eligible(r.breakdown)]
+
+    total = len(eligible_rows)
     total_pages = math.ceil(total / page_size) if total > 0 else 1
     offset = (page - 1) * page_size
-
-    rows = (
-        query.order_by(MachineRCA.created_at.desc(), MachineRCA.rca_id.desc())
-        .offset(offset)
-        .limit(page_size)
-        .all()
-    )
+    rows = eligible_rows[offset : offset + page_size]
 
     return RCAListResponse(
         success=True,
@@ -985,6 +1101,14 @@ def get_rca_by_breakdown(
     _: User = Depends(_require_view_rca),
 ) -> RCASingleResponse:
     breakdown = _resolve_breakdown_or_404(db, breakdown_identifier)
+    if not _is_breakdown_rca_eligible(breakdown):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"No RCA sheet available for breakdown '{breakdown.breakdown_code}' "
+                "(handover downtime <= 30 minutes or handover not submitted)."
+            ),
+        )
     record = (
         _base_rca_query(db)
         .filter(MachineRCA.breakdown_id == breakdown.breakdown_id)
@@ -1014,6 +1138,14 @@ def get_rca_detail(
     _: User = Depends(_require_view_rca),
 ) -> RCASingleResponse:
     record = _get_rca_or_404(db, rca_identifier)
+    if not _is_breakdown_rca_eligible(record.breakdown):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"RCA sheet '{record.rca_code}' is not available because the linked breakdown "
+                "does not exceed 30 minutes based on handover time."
+            ),
+        )
     return RCASingleResponse(success=True, rca=_serialize_rca(record))
 
 

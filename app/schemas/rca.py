@@ -483,9 +483,8 @@ class RCACreate(BaseModel):
         default=None,
         validation_alias=AliasChoices("rev_date", "revDate"),
     )
-    problem_description: str = Field(
-        ...,
-        min_length=1,
+    problem_description: Optional[str] = Field(
+        default=None,
         validation_alias=AliasChoices("problem_description", "problemDescription"),
     )
     date_of_occurrence: Optional[date] = Field(
@@ -607,11 +606,8 @@ class RCACreate(BaseModel):
 
     @field_validator("problem_description", mode="before")
     @classmethod
-    def validate_problem_desc(cls, value: Any) -> str:
-        cleaned = _clean_text(value)
-        if not cleaned:
-            raise ValueError("problem_description is required.")
-        return cleaned
+    def validate_problem_desc(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
 
     @field_validator("found_at", mode="before")
     @classmethod
@@ -939,6 +935,7 @@ class RCABreakdownSummary(BaseModel):
     sub_category: Optional[str] = None
     breakdown_date: date
     raised_at: datetime
+    handover_at: Optional[datetime] = None
     resolved_at: Optional[datetime] = None
     downtime_minutes: Optional[int] = None
     category: str
@@ -1008,7 +1005,7 @@ class RCAOut(BaseModel):
     rev_no: str
     rev_date: Optional[date] = None
     problem_description: str
-    date_of_occurrence: date
+    date_of_occurrence: Union[datetime, date, str]
     found_at: FoundAtType
     found_at_other: Optional[str] = None
     team_members: Optional[str] = None
