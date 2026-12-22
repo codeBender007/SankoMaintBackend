@@ -1,0 +1,198 @@
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Unicode,
+    UnicodeText,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.orm import relationship
+
+from app.core.database import Base
+
+
+class PMCheckSheet(Base):
+    """STD/MNT/F06 — Preventive Maintenance Check List Header, Readings & 3-Stage Workflow."""
+
+    __tablename__ = "PMCheckSheets"
+    __table_args__ = (
+        CheckConstraint(
+            "frequency IN ('M', 'Q', 'H', 'Y')",
+            name="CHK_PMCheckSheets_frequency",
+        ),
+        CheckConstraint(
+            "month_code IS NULL OR month_code IN ('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC')",
+            name="CHK_PMCheckSheets_month_code",
+        ),
+        CheckConstraint(
+            "status IN ('OPEN', 'DRAFT', 'IN_PROGRESS', 'PENDING_ENGINEER_REVIEW', 'PENDING_ADMIN_APPROVAL', 'CLOSED')",
+            name="CHK_PMCheckSheets_status",
+        ),
+        {"schema": "dbo"},
+    )
+
+    pm_id = Column(Integer, primary_key=True, autoincrement=True)
+    pm_code = Column(Unicode(30), nullable=False, unique=True)
+    doc_no = Column(Unicode(50), nullable=False, server_default=text("N'STD/MNT/F06'"))
+    rev_no = Column(Unicode(20), nullable=False, server_default=text("N'00'"))
+    rev_date = Column(Date, nullable=True)
+
+    machine_id = Column(
+        Integer,
+        ForeignKey("dbo.MachineList.MachineId", ondelete="NO ACTION"),
+        nullable=False,
+        index=True,
+    )
+    sub_machine_id = Column(
+        Integer,
+        ForeignKey("dbo.SubMachineList.SubMachineId", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    model = Column(Unicode(200), nullable=True)
+    date_of_insp = Column(Date, nullable=False, index=True)
+    inspected_by = Column(Unicode(150), nullable=True)
+    start_time = Column(Unicode(20), nullable=True)
+    end_time = Column(Unicode(20), nullable=True)
+    frequency = Column(Unicode(20), nullable=False, server_default=text("N'Q'"))
+    month_code = Column(Unicode(10), nullable=True)
+    other_abnormalities = Column(UnicodeText, nullable=True)
+
+    # Nozzle Centering Readings (CP 22)
+    nozzle_top = Column(Unicode(50), nullable=True)
+    nozzle_bottom = Column(Unicode(50), nullable=True)
+    nozzle_opr = Column(Unicode(50), nullable=True)
+    nozzle_nopr = Column(Unicode(50), nullable=True)
+
+    # M/C Leveling Readings (CP 31)
+    level_rear = Column(Unicode(50), nullable=True)
+    level_front = Column(Unicode(50), nullable=True)
+    level_left = Column(Unicode(50), nullable=True)
+    level_right = Column(Unicode(50), nullable=True)
+
+    checked_by = Column(Unicode(150), nullable=True)
+    verified_by = Column(Unicode(150), nullable=True)
+    assigned_technician_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+    assigned_engineer_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+
+    # 3-Stage Workflow Status
+    status = Column(
+        Unicode(40),
+        nullable=False,
+        server_default=text("N'OPEN'"),
+        index=True,
+    )
+    created_by_user_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=False,
+    )
+
+    # Stage 1: Technician Fill & Submit
+    submitted_by_user_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+    submitted_at = Column(DateTime, nullable=True)
+    technician_remarks = Column(UnicodeText, nullable=True)
+
+    # Stage 2: Maintenance Engineer Review & Submit to Admin
+    reviewed_by_user_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+    reviewed_at = Column(DateTime, nullable=True)
+    engineer_remarks = Column(UnicodeText, nullable=True)
+
+    # Stage 3: Admin Final Approval & Closure
+    approved_by_user_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+    approved_at = Column(DateTime, nullable=True)
+    closed_by_user_id = Column(
+        Integer,
+        ForeignKey("dbo.users.user_id", ondelete="NO ACTION"),
+        nullable=True,
+    )
+    closed_at = Column(DateTime, nullable=True)
+    admin_remarks = Column(UnicodeText, nullable=True)
+
+    created_at = Column(DateTime, nullable=False, server_default=func.sysdatetime())
+    updated_at = Column(DateTime, nullable=False, server_default=func.sysdatetime())
+
+    # Relationships
+    machine = relationship("MachineList", foreign_keys=[machine_id])
+    sub_machine = relationship("SubMachineList", foreign_keys=[sub_machine_id])
+    created_by_user = relationship("User", foreign_keys=[created_by_user_id])
+    assigned_technician_user = relationship("User", foreign_keys=[assigned_technician_id])
+    assigned_engineer_user = relationship("User", foreign_keys=[assigned_engineer_id])
+    submitted_by_user = relationship("User", foreign_keys=[submitted_by_user_id])
+    reviewed_by_user = relationship("User", foreign_keys=[reviewed_by_user_id])
+    approved_by_user = relationship("User", foreign_keys=[approved_by_user_id])
+    closed_by_user = relationship("User", foreign_keys=[closed_by_user_id])
+
+    items = relationship(
+        "PMCheckItem",
+        back_populates="checksheet",
+        cascade="all, delete-orphan",
+        order_by="PMCheckItem.pm_item_id",
+    )
+
+
+class PMCheckItem(Base):
+    """STD/MNT/F06 — Area-wise Checklist Rows (52+ Items: 1.1 and 1..51)."""
+
+    __tablename__ = "PMCheckItems"
+    __table_args__ = (
+        UniqueConstraint("pm_id", "s_no", name="UQ_PMCheckItems_pm_sno"),
+        CheckConstraint("frequency IN ('M', 'Q', 'H', 'Y')", name="CHK_PMCheckItems_frequency"),
+        CheckConstraint(
+            "judgement IS NULL OR judgement IN ('OK', 'NOT_OK')",
+            name="CHK_PMCheckItems_judgement",
+        ),
+        CheckConstraint(
+            "decision IS NULL OR decision IN ('OK', 'NOT_OK')",
+            name="CHK_PMCheckItems_decision",
+        ),
+        {"schema": "dbo"},
+    )
+
+    pm_item_id = Column(Integer, primary_key=True, autoincrement=True)
+    pm_id = Column(
+        Integer,
+        ForeignKey("dbo.PMCheckSheets.pm_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    s_no = Column(Unicode(20), nullable=False)
+    area = Column(Unicode(50), nullable=False)
+    check_point = Column(Unicode(500), nullable=False)
+    procedure_text = Column(UnicodeText, nullable=True)
+    checking_method = Column(Unicode(200), nullable=True)
+    specification = Column(UnicodeText, nullable=True)
+    frequency = Column(Unicode(20), nullable=False, server_default=text("N'Q'"))
+    observation_before_pm = Column(UnicodeText, nullable=True)
+    judgement = Column(Unicode(20), nullable=True)
+    action_taken_after_pm = Column(UnicodeText, nullable=True)
+    decision = Column(Unicode(20), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.sysdatetime())
+    updated_at = Column(DateTime, nullable=False, server_default=func.sysdatetime())
+
+    checksheet = relationship("PMCheckSheet", back_populates="items")

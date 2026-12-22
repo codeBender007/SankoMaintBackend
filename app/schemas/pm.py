@@ -1,0 +1,727 @@
+from datetime import date, datetime
+from typing import Any, Literal, Optional
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+PMStatusType = Literal[
+    "OPEN",
+    "DRAFT",
+    "IN_PROGRESS",
+    "PENDING_ENGINEER_REVIEW",
+    "PENDING_ADMIN_APPROVAL",
+    "CLOSED",
+]
+PMFrequencyCode = Literal["M", "Q", "H", "Y"]
+PMMonthCode = Literal[
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+]
+PMResultType = Literal["OK", "NOT_OK"]
+
+_MONTH_CODES = (
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+)
+
+_FREQ_MAP = {
+    "m": "M",
+    "monthly": "M",
+    "q": "Q",
+    "quarterly": "Q",
+    "h": "H",
+    "half-yearly": "H",
+    "half yearly": "H",
+    "half_yearly": "H",
+    "semi-annual": "H",
+    "y": "Y",
+    "yearly": "Y",
+    "annual": "Y",
+}
+
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%d.%m.%Y",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+)
+
+
+def _clean_text(value: Any, max_length: Optional[int] = None) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if max_length is not None and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length]
+    return cleaned
+
+
+def _parse_optional_date(value: Any) -> Optional[date]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text_val = str(value).strip()
+    if not text_val:
+        return None
+    if "T" in text_val:
+        text_val = text_val.split("T", 1)[0]
+    elif " " in text_val:
+        text_val = text_val.split(" ", 1)[0]
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text_val, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid date format: '{value}'. Expected YYYY-MM-DD or DD.MM.YYYY.")
+
+
+def _parse_optional_int_id(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Invalid integer ID.")
+    if isinstance(value, int):
+        return value
+    text_val = str(value).strip()
+    if not text_val or text_val.lower() in {"null", "none", "nan"}:
+        return None
+    try:
+        return int(text_val)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer ID: '{value}'.") from exc
+
+
+def _normalize_pm_frequency(value: Any, *, default: str = "Q") -> str:
+    if value is None or str(value).strip() == "":
+        return default
+    key = str(value).strip().lower()
+    if key in _FREQ_MAP:
+        return _FREQ_MAP[key]
+    raise ValueError("frequency must be one of: M (Monthly), Q (Quarterly), H (Half-Yearly), Y (Yearly).")
+
+
+def _normalize_month_code(value: Any) -> Optional[str]:
+    if value is None or str(value).strip() == "":
+        return None
+    upper = str(value).strip().upper()[:3]
+    if upper in _MONTH_CODES:
+        return upper
+    raise ValueError("month_code must be one of: JAN, FEB, MAR, APR, MAY, JUN, JUL, AUG, SEP, OCT, NOV, DEC.")
+
+
+def _normalize_pm_result(value: Any) -> Optional[str]:
+    if value is None or str(value).strip() == "":
+        return None
+    key = str(value).strip().upper().replace(" ", "_").replace("-", "_")
+    if key in {"OK", "PASS", "✓", "YES", "Y"}:
+        return "OK"
+    if key in {"NOT_OK", "NOTOK", "NG", "FAIL", "FAILED", "X", "✕", "NO", "N"}:
+        return "NOT_OK"
+    raise ValueError("Result must be one of: OK, NOT_OK.")
+
+
+# ---------------------------------------------------------------------------
+# Child Section Input Schema (PMCheckItems — 52+ Area-wise Rows)
+# ---------------------------------------------------------------------------
+
+
+class PMCheckItemIn(BaseModel):
+    s_no: str = Field(
+        ...,
+        min_length=1,
+        max_length=20,
+        validation_alias=AliasChoices("s_no", "sNo", "sno", "no"),
+    )
+    area: str = Field(
+        default="IMM",
+        max_length=50,
+        validation_alias=AliasChoices("area", "Area", "areaGroup"),
+    )
+    check_point: str = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        validation_alias=AliasChoices("check_point", "checkPoint", "checkpoint"),
+    )
+    procedure_text: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("procedure_text", "procedureText", "procedure"),
+    )
+    checking_method: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        validation_alias=AliasChoices("checking_method", "checkingMethod", "method"),
+    )
+    specification: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("specification", "Specification"),
+    )
+    frequency: PMFrequencyCode = Field(
+        default="Q",
+        validation_alias=AliasChoices("frequency", "freq", "Frequency"),
+    )
+    observation_before_pm: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("observation_before_pm", "observationBeforePm", "observation", "obs"),
+    )
+    judgement: Optional[PMResultType] = Field(
+        default=None,
+        validation_alias=AliasChoices("judgement", "judgment", "juge"),
+    )
+    action_taken_after_pm: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("action_taken_after_pm", "actionTakenAfterPm", "actionTaken", "action"),
+    )
+    decision: Optional[PMResultType] = Field(
+        default=None,
+        validation_alias=AliasChoices("decision", "Decision", "result"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("s_no", mode="before")
+    @classmethod
+    def validate_s_no(cls, value: Any) -> str:
+        cleaned = _clean_text(value, max_length=20)
+        if not cleaned:
+            raise ValueError("s_no is required.")
+        return cleaned
+
+    @field_validator("area", mode="before")
+    @classmethod
+    def validate_area(cls, value: Any) -> str:
+        cleaned = _clean_text(value, max_length=50)
+        if not cleaned:
+            return "IMM"
+        area_map = {
+            "img1": "IMM",
+            "img2": "IMM",
+            "img": "IMM",
+            "imm": "IMM",
+            "matl": "MAT RECEIVER",
+            "mat receiver": "MAT RECEIVER",
+            "mat'l receiver": "MAT RECEIVER",
+            "mtc": "MTC",
+            "robot": "ROBOT",
+            "robot arm": "ROBOT",
+            "hrtc": "HRTC",
+        }
+        return area_map.get(cleaned.lower(), cleaned)
+
+    @field_validator("check_point", mode="before")
+    @classmethod
+    def validate_check_point(cls, value: Any) -> str:
+        cleaned = _clean_text(value, max_length=500)
+        if not cleaned:
+            raise ValueError("check_point is required.")
+        return cleaned
+
+    @field_validator("procedure_text", "specification", "observation_before_pm", "action_taken_after_pm", mode="before")
+    @classmethod
+    def validate_long_texts(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+    @field_validator("checking_method", mode="before")
+    @classmethod
+    def validate_method(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=200)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> str:
+        return _normalize_pm_frequency(value, default="Q")
+
+    @field_validator("judgement", "decision", mode="before")
+    @classmethod
+    def validate_result(cls, value: Any) -> Optional[str]:
+        return _normalize_pm_result(value)
+
+
+# ---------------------------------------------------------------------------
+# Parent Input Schemas (Create, Schedule Update, 3-Stage Workflow Actions)
+# ---------------------------------------------------------------------------
+
+
+class PMCreate(BaseModel):
+    """Create / schedule a STD/MNT/F06 PM CheckSheet (Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("machine_id", "machineId", "MachineId"),
+    )
+    sub_machine_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"),
+    )
+    doc_no: str = Field(
+        default="STD/MNT/F06",
+        max_length=50,
+        validation_alias=AliasChoices("doc_no", "docNo"),
+    )
+    rev_no: str = Field(
+        default="00",
+        max_length=20,
+        validation_alias=AliasChoices("rev_no", "revNo"),
+    )
+    rev_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("rev_date", "revDate"),
+    )
+    model: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        validation_alias=AliasChoices("model", "Model"),
+    )
+    date_of_insp: date = Field(
+        ...,
+        validation_alias=AliasChoices("date_of_insp", "dateOfInsp", "scheduled_date", "scheduledDate", "inspectionDate", "date"),
+    )
+    inspected_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("inspected_by", "inspectedBy"),
+    )
+    start_time: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("start_time", "startTime"),
+    )
+    end_time: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("end_time", "endTime"),
+    )
+    frequency: PMFrequencyCode = Field(
+        default="Q",
+        validation_alias=AliasChoices("frequency", "Frequency", "pmFrequency"),
+    )
+    month_code: Optional[PMMonthCode] = Field(
+        default=None,
+        validation_alias=AliasChoices("month_code", "monthCode", "selectedMonth"),
+    )
+    other_abnormalities: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("other_abnormalities", "otherAbnormalities"),
+    )
+
+    # Nozzle Centering Readings (CP 22)
+    nozzle_top: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_top", "nozzleTop"))
+    nozzle_bottom: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_bottom", "nozzleBottom"))
+    nozzle_opr: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_opr", "nozzleOpr"))
+    nozzle_nopr: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_nopr", "nozzleNopr"))
+
+    # M/C Leveling Readings (CP 31)
+    level_rear: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_rear", "levelRear"))
+    level_front: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_front", "levelFront"))
+    level_left: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_left", "levelLeft"))
+    level_right: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_right", "levelRight"))
+
+    checked_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("checked_by", "checkedBy"))
+    verified_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("verified_by", "verifiedBy"))
+
+    assigned_technician_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"),
+    )
+    assigned_engineer_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"),
+    )
+    items: list[PMCheckItemIn] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("items", "check_items", "checkItems", "checklistItems"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", mode="before")
+    @classmethod
+    def validate_machine_id(cls, value: Any) -> int:
+        parsed = _parse_optional_int_id(value)
+        if parsed is None or parsed < 1:
+            raise ValueError("Valid machine_id is required.")
+        return parsed
+
+    @field_validator("sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_optional_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> str:
+        return _clean_text(value, max_length=50) or "STD/MNT/F06"
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> str:
+        return _clean_text(value, max_length=20) or "00"
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("date_of_insp", mode="before")
+    @classmethod
+    def validate_date_of_insp(cls, value: Any) -> date:
+        parsed = _parse_optional_date(value)
+        if parsed is None:
+            raise ValueError("date_of_insp is required.")
+        return parsed
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> str:
+        return _normalize_pm_frequency(value, default="Q")
+
+    @field_validator("month_code", mode="before")
+    @classmethod
+    def validate_month_code(cls, value: Any) -> Optional[str]:
+        return _normalize_month_code(value)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def validate_model(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=200)
+
+    @field_validator("inspected_by", "checked_by", "verified_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("start_time", "end_time", mode="before")
+    @classmethod
+    def validate_times(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator(
+        "nozzle_top", "nozzle_bottom", "nozzle_opr", "nozzle_nopr",
+        "level_rear", "level_front", "level_left", "level_right",
+        mode="before",
+    )
+    @classmethod
+    def validate_readings(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("other_abnormalities", mode="before")
+    @classmethod
+    def validate_other_abn(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class PMScheduleUpdate(BaseModel):
+    """Update PM CheckSheet schedule/header metadata (Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("machine_id", "machineId", "MachineId"))
+    sub_machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"))
+    doc_no: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("doc_no", "docNo"))
+    rev_no: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("rev_no", "revNo"))
+    rev_date: Optional[date] = Field(default=None, validation_alias=AliasChoices("rev_date", "revDate"))
+    model: Optional[str] = Field(default=None, max_length=200, validation_alias=AliasChoices("model", "Model"))
+    date_of_insp: Optional[date] = Field(default=None, validation_alias=AliasChoices("date_of_insp", "dateOfInsp", "scheduled_date", "scheduledDate"))
+    inspected_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("inspected_by", "inspectedBy"))
+    start_time: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("start_time", "startTime"))
+    end_time: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("end_time", "endTime"))
+    frequency: Optional[PMFrequencyCode] = Field(default=None, validation_alias=AliasChoices("frequency", "Frequency", "pmFrequency"))
+    month_code: Optional[PMMonthCode] = Field(default=None, validation_alias=AliasChoices("month_code", "monthCode", "selectedMonth"))
+    assigned_technician_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"))
+    assigned_engineer_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"))
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", "sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("rev_date", "date_of_insp", mode="before")
+    @classmethod
+    def validate_dates(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_pm_frequency(value)
+
+    @field_validator("month_code", mode="before")
+    @classmethod
+    def validate_month_code(cls, value: Any) -> Optional[str]:
+        return _normalize_month_code(value)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("rev_no", "start_time", "end_time", mode="before")
+    @classmethod
+    def validate_short(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def validate_model(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=200)
+
+    @field_validator("inspected_by", mode="before")
+    @classmethod
+    def validate_name(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+
+class PMFillSubmitRequest(BaseModel):
+    """Stage 1 — Technician fills PM items, nozzle centering (CP 22), leveling (CP 31), timing & submits."""
+
+    inspected_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("inspected_by", "inspectedBy"))
+    start_time: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("start_time", "startTime"))
+    end_time: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("end_time", "endTime"))
+    month_code: Optional[PMMonthCode] = Field(default=None, validation_alias=AliasChoices("month_code", "monthCode", "selectedMonth"))
+    other_abnormalities: Optional[str] = Field(default=None, validation_alias=AliasChoices("other_abnormalities", "otherAbnormalities"))
+
+    nozzle_top: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_top", "nozzleTop"))
+    nozzle_bottom: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_bottom", "nozzleBottom"))
+    nozzle_opr: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_opr", "nozzleOpr"))
+    nozzle_nopr: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("nozzle_nopr", "nozzleNopr"))
+
+    level_rear: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_rear", "levelRear"))
+    level_front: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_front", "levelFront"))
+    level_left: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_left", "levelLeft"))
+    level_right: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_right", "levelRight"))
+
+    checked_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("checked_by", "checkedBy"))
+    items: Optional[list[PMCheckItemIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("items", "check_items", "checkItems", "checklistItems"),
+    )
+    technician_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("technician_remarks", "technicianRemarks", "remarks", "notes"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("month_code", mode="before")
+    @classmethod
+    def validate_month_code(cls, value: Any) -> Optional[str]:
+        return _normalize_month_code(value)
+
+    @field_validator("inspected_by", "checked_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("start_time", "end_time", mode="before")
+    @classmethod
+    def validate_times(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator(
+        "nozzle_top", "nozzle_bottom", "nozzle_opr", "nozzle_nopr",
+        "level_rear", "level_front", "level_left", "level_right",
+        mode="before",
+    )
+    @classmethod
+    def validate_readings(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("other_abnormalities", "technician_remarks", mode="before")
+    @classmethod
+    def validate_texts(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class PMEngineerReviewRequest(BaseModel):
+    """Stage 2 — Maintenance Engineer reviews Technician-submitted PM sheet and submits to Admin."""
+
+    verified_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("verified_by", "verifiedBy"),
+    )
+    engineer_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("engineer_remarks", "engineerRemarks", "reviewRemarks", "remarks"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("verified_by", mode="before")
+    @classmethod
+    def validate_verified_by(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("engineer_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class PMAdminApproveRequest(BaseModel):
+    """Stage 3 — Admin approves & closes reviewed PM CheckSheet."""
+
+    verified_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("verified_by", "verifiedBy"),
+    )
+    admin_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("admin_remarks", "adminRemarks", "approvalRemarks", "remarks"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("verified_by", mode="before")
+    @classmethod
+    def validate_verified_by(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("admin_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+# ---------------------------------------------------------------------------
+# Output / Response Schemas
+# ---------------------------------------------------------------------------
+
+
+class PMUserRef(BaseModel):
+    user_id: int
+    employee_code: str
+    full_name: str
+    department: Optional[str] = None
+
+
+class PMCheckItemOut(BaseModel):
+    pm_item_id: int
+    pm_id: int
+    s_no: str
+    area: str
+    check_point: str
+    procedure_text: Optional[str] = None
+    checking_method: Optional[str] = None
+    specification: Optional[str] = None
+    frequency: str
+    observation_before_pm: Optional[str] = None
+    judgement: Optional[PMResultType] = None
+    action_taken_after_pm: Optional[str] = None
+    decision: Optional[PMResultType] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class PMOut(BaseModel):
+    pm_id: int
+    pm_code: str
+    doc_no: str
+    rev_no: str
+    rev_date: Optional[date] = None
+
+    machine_id: int
+    machine_name: str
+    main_machine: str
+    sub_machine_id: Optional[int] = None
+    sub_machine_name: Optional[str] = None
+    sub_category: Optional[str] = None
+
+    model: Optional[str] = None
+    date_of_insp: date
+    inspected_by: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    frequency: str
+    month_code: Optional[str] = None
+    other_abnormalities: Optional[str] = None
+
+    # Nozzle Centering Readings (CP 22)
+    nozzle_top: Optional[str] = None
+    nozzle_bottom: Optional[str] = None
+    nozzle_opr: Optional[str] = None
+    nozzle_nopr: Optional[str] = None
+
+    # M/C Leveling Readings (CP 31)
+    level_rear: Optional[str] = None
+    level_front: Optional[str] = None
+    level_left: Optional[str] = None
+    level_right: Optional[str] = None
+
+    checked_by: Optional[str] = None
+    verified_by: Optional[str] = None
+
+    status: PMStatusType
+    status_display: str
+
+    created_by_user_id: int
+    created_by_user: Optional[PMUserRef] = None
+    assigned_technician_id: Optional[int] = None
+    assigned_technician_user: Optional[PMUserRef] = None
+    assigned_engineer_id: Optional[int] = None
+    assigned_engineer_user: Optional[PMUserRef] = None
+
+    # Stage 1: Technician
+    submitted_by_user_id: Optional[int] = None
+    submitted_by_user: Optional[PMUserRef] = None
+    submitted_at: Optional[datetime] = None
+    technician_remarks: Optional[str] = None
+
+    # Stage 2: Maintenance Engineer
+    reviewed_by_user_id: Optional[int] = None
+    reviewed_by_user: Optional[PMUserRef] = None
+    reviewed_at: Optional[datetime] = None
+    engineer_remarks: Optional[str] = None
+
+    # Stage 3: Admin
+    approved_by_user_id: Optional[int] = None
+    approved_by_user: Optional[PMUserRef] = None
+    approved_at: Optional[datetime] = None
+    closed_by_user_id: Optional[int] = None
+    closed_by_user: Optional[PMUserRef] = None
+    closed_at: Optional[datetime] = None
+    admin_remarks: Optional[str] = None
+
+    # Normalized Child Table (PMCheckItems)
+    items: list[PMCheckItemOut] = Field(default_factory=list)
+
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class PMListResponse(BaseModel):
+    success: bool = True
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[PMOut] = Field(default_factory=list)
+
+
+class PMSingleResponse(BaseModel):
+    success: bool = True
+    pm: PMOut
+
+
+class PMMutationResponse(BaseModel):
+    success: bool = True
+    message: str
+    pm: PMOut
+
+
+class PMDeleteResponse(BaseModel):
+    success: bool = True
+    message: str
+    deleted_pm_id: int
+    deleted_pm_code: str

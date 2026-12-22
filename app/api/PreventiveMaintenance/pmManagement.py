@@ -1,0 +1,970 @@
+from datetime import date, datetime
+import math
+import re
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.machine import MachineList, SubMachineList
+from app.models.pm import PMCheckItem, PMCheckSheet
+from app.models.user import RolePermission, User
+from app.schemas.pm import (
+    PMAdminApproveRequest,
+    PMCheckItemIn,
+    PMCheckItemOut,
+    PMCreate,
+    PMDeleteResponse,
+    PMEngineerReviewRequest,
+    PMFillSubmitRequest,
+    PMListResponse,
+    PMMutationResponse,
+    PMOut,
+    PMScheduleUpdate,
+    PMSingleResponse,
+    PMUserRef,
+)
+
+router = APIRouter(prefix="/api/pm", tags=["Preventive Maintenance (STD/MNT/F06)"])
+
+_CODE_SEQ_RE = re.compile(r"(\d+)$")
+
+_STAGE1_ALLOWED_STATUSES = {"OPEN", "DRAFT", "IN_PROGRESS"}
+
+_MONTH_CODES = (
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+)
+
+_STATUS_DISPLAY_MAP = {
+    "OPEN": "Open",
+    "DRAFT": "Draft",
+    "IN_PROGRESS": "In Progress",
+    "PENDING_ENGINEER_REVIEW": "Pending Engineer Review",
+    "PENDING_ADMIN_APPROVAL": "Pending Admin Approval",
+    "CLOSED": "Approved & Closed",
+}
+
+_STATUS_QUERY_ALIAS_MAP = {
+    "open": "OPEN",
+    "draft": "DRAFT",
+    "in_progress": "IN_PROGRESS",
+    "in progress": "IN_PROGRESS",
+    "pending_engineer_review": "PENDING_ENGINEER_REVIEW",
+    "pending engineer review": "PENDING_ENGINEER_REVIEW",
+    "pending_admin_approval": "PENDING_ADMIN_APPROVAL",
+    "pending admin approval": "PENDING_ADMIN_APPROVAL",
+    "approved": "CLOSED",
+    "closed": "CLOSED",
+    "approved & closed": "CLOSED",
+}
+
+
+# ---------------------------------------------------------------------------
+# Strict RBAC Helpers (PM Module Only)
+# ---------------------------------------------------------------------------
+
+
+def _role_name_lower(user: User) -> str:
+    return (user.role.role_name or "").strip().lower() if user.role else ""
+
+
+def _is_admin(user: User) -> bool:
+    return bool(
+        user.role and (_role_name_lower(user) == "admin" or bool(user.role.is_protected))
+    )
+
+
+def _is_maintenance_engineer(user: User) -> bool:
+    return _role_name_lower(user) in {"engineer", "maintenance engineer"}
+
+
+def _is_technician(user: User) -> bool:
+    return _role_name_lower(user) == "technician"
+
+
+def _has_any_permission(db: Session, user: User, permission_keys: tuple[str, ...]) -> bool:
+    if _is_admin(user):
+        return True
+    return (
+        db.query(RolePermission.role_permission_id)
+        .filter(
+            RolePermission.role_id == user.role_id,
+            RolePermission.permission_key.in_(permission_keys),
+        )
+        .first()
+        is not None
+    )
+
+
+def _require_pm_view(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    if not _has_any_permission(db, current_user, ("pm.view_calendar", "pm.view_history")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view Preventive Maintenance checksheets.",
+        )
+    return current_user
+
+
+def _require_pm_creator(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Strictly allow Admin and Maintenance Engineer ONLY to create/add or edit PM schedules."""
+    if _is_admin(current_user):
+        return current_user
+    if _is_maintenance_engineer(current_user) and _has_any_permission(
+        db, current_user, ("pm.schedule", "pm.edit_schedule")
+    ):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only Admin or Maintenance Engineer can create or modify Preventive Maintenance schedules.",
+    )
+
+
+def _require_pm_stage1_technician(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Stage 1: Technician fills & submits STD/MNT/F06 PM checksheet."""
+    if _is_technician(current_user) and _has_any_permission(
+        db, current_user, ("pm.fill_checklist", "pm.submit_checklist")
+    ):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only a Technician with PM checklist permissions can fill and submit Stage 1 PM reports.",
+    )
+
+
+def _require_pm_stage2_engineer(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Stage 2: Maintenance Engineer reviews Technician-submitted PM sheet and submits to Admin."""
+    if _is_maintenance_engineer(current_user) and _has_any_permission(
+        db, current_user, ("pm.review_checklist",)
+    ):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only a Maintenance Engineer can review and submit PM reports to Admin (Stage 2).",
+    )
+
+
+def _require_pm_stage3_admin(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Stage 3: Admin ONLY approves and closes reviewed PM checksheets."""
+    if _is_admin(current_user):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only an Admin can approve and close PM reports (Stage 3).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+
+def _serialize_user_ref(user: Optional[User]) -> Optional[PMUserRef]:
+    if user is None:
+        return None
+    return PMUserRef(
+        user_id=user.user_id,
+        employee_code=user.employee_code,
+        full_name=user.full_name,
+        department=user.department,
+    )
+
+
+def _pm_sno_sort_key(s_no: str):
+    """Order '1.1' before '1', '2', ..., '51' matching STD/MNT/F06 sheet sequence."""
+    cleaned = str(s_no or "").strip()
+    if cleaned == "1.1":
+        return (0, 0, cleaned)
+    try:
+        return (1, float(cleaned), cleaned)
+    except ValueError:
+        return (2, 0, cleaned)
+
+
+def _serialize_pm(item: PMCheckSheet) -> PMOut:
+    machine = item.machine
+    sub_machine = item.sub_machine
+
+    items_out = [
+        PMCheckItemOut(
+            pm_item_id=row.pm_item_id,
+            pm_id=row.pm_id,
+            s_no=row.s_no,
+            area=row.area,
+            check_point=row.check_point,
+            procedure_text=row.procedure_text,
+            checking_method=row.checking_method,
+            specification=row.specification,
+            frequency=row.frequency,
+            observation_before_pm=row.observation_before_pm,
+            judgement=row.judgement,
+            action_taken_after_pm=row.action_taken_after_pm,
+            decision=row.decision,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in sorted(item.items or [], key=lambda x: _pm_sno_sort_key(x.s_no))
+    ]
+
+    return PMOut(
+        pm_id=item.pm_id,
+        pm_code=item.pm_code,
+        doc_no=item.doc_no,
+        rev_no=item.rev_no,
+        rev_date=item.rev_date,
+        machine_id=item.machine_id,
+        machine_name=machine.MachineName if machine else "",
+        main_machine=machine.MainMachine if machine else "",
+        sub_machine_id=item.sub_machine_id,
+        sub_machine_name=sub_machine.MachineName if sub_machine else None,
+        sub_category=sub_machine.SubCategory if sub_machine else None,
+        model=item.model,
+        date_of_insp=item.date_of_insp,
+        inspected_by=item.inspected_by,
+        start_time=item.start_time,
+        end_time=item.end_time,
+        frequency=item.frequency,
+        month_code=item.month_code,
+        other_abnormalities=item.other_abnormalities,
+        nozzle_top=item.nozzle_top,
+        nozzle_bottom=item.nozzle_bottom,
+        nozzle_opr=item.nozzle_opr,
+        nozzle_nopr=item.nozzle_nopr,
+        level_rear=item.level_rear,
+        level_front=item.level_front,
+        level_left=item.level_left,
+        level_right=item.level_right,
+        checked_by=item.checked_by,
+        verified_by=item.verified_by,
+        status=item.status,
+        status_display=_STATUS_DISPLAY_MAP.get(item.status, item.status),
+        created_by_user_id=item.created_by_user_id,
+        created_by_user=_serialize_user_ref(item.created_by_user),
+        assigned_technician_id=item.assigned_technician_id,
+        assigned_technician_user=_serialize_user_ref(item.assigned_technician_user),
+        assigned_engineer_id=item.assigned_engineer_id,
+        assigned_engineer_user=_serialize_user_ref(item.assigned_engineer_user),
+        submitted_by_user_id=item.submitted_by_user_id,
+        submitted_by_user=_serialize_user_ref(item.submitted_by_user),
+        submitted_at=item.submitted_at,
+        technician_remarks=item.technician_remarks,
+        reviewed_by_user_id=item.reviewed_by_user_id,
+        reviewed_by_user=_serialize_user_ref(item.reviewed_by_user),
+        reviewed_at=item.reviewed_at,
+        engineer_remarks=item.engineer_remarks,
+        approved_by_user_id=item.approved_by_user_id,
+        approved_by_user=_serialize_user_ref(item.approved_by_user),
+        approved_at=item.approved_at,
+        closed_by_user_id=item.closed_by_user_id,
+        closed_by_user=_serialize_user_ref(item.closed_by_user),
+        closed_at=item.closed_at,
+        admin_remarks=item.admin_remarks,
+        items=items_out,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
+
+
+def _base_pm_query(db: Session):
+    return db.query(PMCheckSheet).options(
+        joinedload(PMCheckSheet.machine),
+        joinedload(PMCheckSheet.sub_machine),
+        joinedload(PMCheckSheet.created_by_user),
+        joinedload(PMCheckSheet.assigned_technician_user),
+        joinedload(PMCheckSheet.assigned_engineer_user),
+        joinedload(PMCheckSheet.submitted_by_user),
+        joinedload(PMCheckSheet.reviewed_by_user),
+        joinedload(PMCheckSheet.approved_by_user),
+        joinedload(PMCheckSheet.closed_by_user),
+        selectinload(PMCheckSheet.items),
+    )
+
+
+def _get_pm_or_404(db: Session, identifier: str) -> PMCheckSheet:
+    cleaned = str(identifier or "").strip()
+    query = _base_pm_query(db)
+    record: Optional[PMCheckSheet] = None
+    if cleaned.isdigit():
+        record = query.filter(PMCheckSheet.pm_id == int(cleaned)).first()
+    if record is None:
+        record = query.filter(
+            func.lower(PMCheckSheet.pm_code) == cleaned.lower()
+        ).first()
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"PM checksheet '{identifier}' not found.",
+        )
+    return record
+
+
+def _generate_next_pm_code(db: Session, year: int) -> str:
+    prefix = f"PM-{year}-"
+    existing_codes = (
+        db.query(PMCheckSheet.pm_code)
+        .filter(PMCheckSheet.pm_code.like(f"{prefix}%"))
+        .all()
+    )
+    max_seq = 0
+    for (code,) in existing_codes:
+        if not code:
+            continue
+        match = _CODE_SEQ_RE.search(code)
+        if match:
+            seq = int(match.group(1))
+            if seq > max_seq:
+                max_seq = seq
+    return f"{prefix}{max_seq + 1:03d}"
+
+
+def _validate_machine_and_sub_machine(
+    db: Session, machine_id: int, sub_machine_id: Optional[int]
+) -> tuple[MachineList, Optional[SubMachineList]]:
+    machine = db.query(MachineList).filter(MachineList.MachineId == machine_id).first()
+    if machine is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Machine with ID {machine_id} not found.",
+        )
+    sub_machine: Optional[SubMachineList] = None
+    if sub_machine_id is not None:
+        sub_machine = (
+            db.query(SubMachineList)
+            .filter(SubMachineList.SubMachineId == sub_machine_id)
+            .first()
+        )
+        if sub_machine is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Sub-machine with ID {sub_machine_id} not found.",
+            )
+        if sub_machine.MachineId != machine.MachineId:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Sub-machine {sub_machine_id} does not belong to MachineId {machine_id}.",
+            )
+    return machine, sub_machine
+
+
+def _validate_optional_user(db: Session, user_id: Optional[int], label: str) -> None:
+    if user_id is None:
+        return
+    exists = db.query(User.user_id).filter(User.user_id == user_id).first()
+    if exists is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{label} user with ID {user_id} not found.",
+        )
+
+
+def _upsert_pm_items(
+    db: Session,
+    checksheet: PMCheckSheet,
+    items: list[PMCheckItemIn],
+) -> None:
+    if not items:
+        return
+
+    existing_by_sno = {
+        row.s_no: row
+        for row in db.query(PMCheckItem)
+        .filter(PMCheckItem.pm_id == checksheet.pm_id)
+        .all()
+    }
+
+    for item in items:
+        existing = existing_by_sno.get(item.s_no)
+        if existing is not None:
+            existing.area = item.area
+            existing.check_point = item.check_point
+            if item.procedure_text is not None:
+                existing.procedure_text = item.procedure_text
+            if item.checking_method is not None:
+                existing.checking_method = item.checking_method
+            if item.specification is not None:
+                existing.specification = item.specification
+            existing.frequency = item.frequency
+            existing.observation_before_pm = item.observation_before_pm
+            existing.judgement = item.judgement
+            existing.action_taken_after_pm = item.action_taken_after_pm
+            existing.decision = item.decision
+            existing.updated_at = func.sysdatetime()
+        else:
+            new_row = PMCheckItem(
+                pm_id=checksheet.pm_id,
+                s_no=item.s_no,
+                area=item.area,
+                check_point=item.check_point,
+                procedure_text=item.procedure_text,
+                checking_method=item.checking_method,
+                specification=item.specification,
+                frequency=item.frequency,
+                observation_before_pm=item.observation_before_pm,
+                judgement=item.judgement,
+                action_taken_after_pm=item.action_taken_after_pm,
+                decision=item.decision,
+            )
+            db.add(new_row)
+            existing_by_sno[item.s_no] = new_row
+
+
+# ---------------------------------------------------------------------------
+# 1. Create / Schedule PM CheckSheet (Admin & Maintenance Engineer ONLY)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+@router.post(
+    "/",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+    include_in_schema=False,
+)
+def create_pm_checksheet(
+    payload: PMCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_creator),
+) -> PMMutationResponse:
+    machine, sub_machine = _validate_machine_and_sub_machine(
+        db, payload.machine_id, payload.sub_machine_id
+    )
+    _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+    _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    pm_code = _generate_next_pm_code(db, payload.date_of_insp.year)
+    month_code = payload.month_code or _MONTH_CODES[payload.date_of_insp.month - 1]
+    model_val = payload.model or machine.Model
+
+    record = PMCheckSheet(
+        pm_code=pm_code,
+        doc_no=payload.doc_no,
+        rev_no=payload.rev_no,
+        rev_date=payload.rev_date,
+        machine_id=machine.MachineId,
+        sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
+        model=model_val,
+        date_of_insp=payload.date_of_insp,
+        inspected_by=payload.inspected_by,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        frequency=payload.frequency,
+        month_code=month_code,
+        other_abnormalities=payload.other_abnormalities,
+        nozzle_top=payload.nozzle_top,
+        nozzle_bottom=payload.nozzle_bottom,
+        nozzle_opr=payload.nozzle_opr,
+        nozzle_nopr=payload.nozzle_nopr,
+        level_rear=payload.level_rear,
+        level_front=payload.level_front,
+        level_left=payload.level_left,
+        level_right=payload.level_right,
+        checked_by=payload.checked_by,
+        verified_by=payload.verified_by,
+        assigned_technician_id=payload.assigned_technician_id,
+        assigned_engineer_id=payload.assigned_engineer_id,
+        status="OPEN",
+        created_by_user_id=current_user.user_id,
+    )
+
+    try:
+        db.add(record)
+        db.flush()
+        if payload.items:
+            _upsert_pm_items(db, record, payload.items)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to create PM checksheet due to a database constraint ({exc.orig}).",
+        )
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=f"PM checksheet '{loaded.pm_code}' created successfully.",
+        pm=_serialize_pm(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. List & Get Single PM CheckSheets
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "",
+    response_model=PMListResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.get(
+    "/",
+    response_model=PMListResponse,
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
+)
+def list_pm_checksheets(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    machine_id: Optional[int] = Query(default=None, ge=1),
+    frequency: Optional[str] = Query(default=None),
+    month_code: Optional[str] = Query(default=None),
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> PMListResponse:
+    query = _base_pm_query(db)
+
+    if status_filter and status_filter.strip() and status_filter.strip().lower() not in {"all", "all status"}:
+        normalized = _STATUS_QUERY_ALIAS_MAP.get(
+            status_filter.strip().lower(),
+            status_filter.strip().upper(),
+        )
+        query = query.filter(PMCheckSheet.status == normalized)
+
+    if machine_id is not None:
+        query = query.filter(PMCheckSheet.machine_id == machine_id)
+
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        freq_map = {"monthly": "M", "quarterly": "Q", "half-yearly": "H", "yearly": "Y"}
+        norm_freq = freq_map.get(frequency.strip().lower(), frequency.strip().upper())
+        query = query.filter(PMCheckSheet.frequency == norm_freq)
+
+    if month_code and month_code.strip():
+        query = query.filter(PMCheckSheet.month_code == month_code.strip().upper()[:3])
+
+    if date_from is not None:
+        query = query.filter(PMCheckSheet.date_of_insp >= date_from)
+
+    if date_to is not None:
+        query = query.filter(PMCheckSheet.date_of_insp <= date_to)
+
+    if search and search.strip():
+        term = f"%{search.strip().lower()}%"
+        query = query.outerjoin(PMCheckSheet.machine).filter(
+            or_(
+                func.lower(PMCheckSheet.pm_code).like(term),
+                func.lower(PMCheckSheet.doc_no).like(term),
+                func.lower(PMCheckSheet.model).like(term),
+                func.lower(MachineList.MachineName).like(term),
+            )
+        )
+
+    total = int(query.count())
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+    offset = (page - 1) * page_size
+
+    rows = (
+        query.order_by(
+            PMCheckSheet.date_of_insp.desc(),
+            PMCheckSheet.pm_id.desc(),
+        )
+        .offset(offset)
+        .limit(page_size)
+        .all()
+    )
+
+    return PMListResponse(
+        success=True,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=[_serialize_pm(r) for r in rows],
+    )
+
+
+@router.get(
+    "/{pm_identifier}",
+    response_model=PMSingleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_pm_checksheet(
+    pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> PMSingleResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    return PMSingleResponse(success=True, pm=_serialize_pm(record))
+
+
+# ---------------------------------------------------------------------------
+# 3. Edit / Delete PM Schedule (Admin & Maintenance Engineer ONLY)
+# ---------------------------------------------------------------------------
+
+
+@router.put(
+    "/{pm_identifier}",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_pm_schedule(
+    pm_identifier: str,
+    payload: PMScheduleUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> PMMutationResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    if record.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"PM checksheet '{record.pm_code}' is already closed and cannot be edited.",
+        )
+
+    fields_set = payload.model_fields_set
+    if "machine_id" in fields_set or "sub_machine_id" in fields_set:
+        target_machine_id = (
+            payload.machine_id
+            if "machine_id" in fields_set and payload.machine_id is not None
+            else record.machine_id
+        )
+        target_sub_id = (
+            payload.sub_machine_id if "sub_machine_id" in fields_set else record.sub_machine_id
+        )
+        machine, sub_machine = _validate_machine_and_sub_machine(
+            db, target_machine_id, target_sub_id
+        )
+        record.machine_id = machine.MachineId
+        record.sub_machine_id = sub_machine.SubMachineId if sub_machine else None
+
+    if "assigned_technician_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+        record.assigned_technician_id = payload.assigned_technician_id
+
+    if "assigned_engineer_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+        record.assigned_engineer_id = payload.assigned_engineer_id
+
+    for attr in (
+        "doc_no", "rev_no", "rev_date", "model", "date_of_insp",
+        "inspected_by", "start_time", "end_time", "frequency", "month_code",
+    ):
+        if attr in fields_set:
+            val = getattr(payload, attr)
+            if attr in {"doc_no", "rev_no", "date_of_insp", "frequency"} and val is None:
+                continue
+            setattr(record, attr, val)
+
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=f"PM checksheet '{loaded.pm_code}' updated successfully.",
+        pm=_serialize_pm(loaded),
+    )
+
+
+@router.delete(
+    "/{pm_identifier}",
+    response_model=PMDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def delete_pm_schedule(
+    pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> PMDeleteResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    deleted_id = record.pm_id
+    deleted_code = record.pm_code
+    db.delete(record)
+    db.commit()
+    return PMDeleteResponse(
+        success=True,
+        message=f"PM checksheet '{deleted_code}' deleted successfully.",
+        deleted_pm_id=deleted_id,
+        deleted_pm_code=deleted_code,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Stage 1 — Technician Fills & Submits PM Items + Nozzle/Leveling Readings
+#    (OPEN/DRAFT/IN_PROGRESS -> PENDING_ENGINEER_REVIEW)
+# ---------------------------------------------------------------------------
+
+
+def _apply_pm_fill_payload(
+    db: Session, record: PMCheckSheet, payload: PMFillSubmitRequest
+) -> None:
+    fields_set = payload.model_fields_set
+    for attr in (
+        "inspected_by",
+        "start_time",
+        "end_time",
+        "month_code",
+        "other_abnormalities",
+        "nozzle_top",
+        "nozzle_bottom",
+        "nozzle_opr",
+        "nozzle_nopr",
+        "level_rear",
+        "level_front",
+        "level_left",
+        "level_right",
+        "checked_by",
+        "technician_remarks",
+    ):
+        if attr in fields_set:
+            setattr(record, attr, getattr(payload, attr))
+
+    if payload.items is not None:
+        _upsert_pm_items(db, record, payload.items)
+
+
+@router.put(
+    "/{pm_identifier}/fill",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{pm_identifier}/fill",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def fill_pm_checksheet(
+    pm_identifier: str,
+    payload: PMFillSubmitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> PMMutationResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    if record.status not in _STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"PM checksheet '{record.pm_code}' is in '{record.status}' status "
+                "and cannot be edited in Stage 1."
+            ),
+        )
+
+    _apply_pm_fill_payload(db, record, payload)
+    record.submitted_by_user_id = current_user.user_id
+    record.status = "IN_PROGRESS"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=f"PM checksheet '{loaded.pm_code}' progress saved by Technician.",
+        pm=_serialize_pm(loaded),
+    )
+
+
+@router.post(
+    "/{pm_identifier}/submit",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{pm_identifier}/submit",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{pm_identifier}/submit",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def submit_pm_checksheet(
+    pm_identifier: str,
+    payload: Optional[PMFillSubmitRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> PMMutationResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    if record.status not in _STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Only OPEN, DRAFT, or IN_PROGRESS PM checksheets can be submitted by Technician."
+            ),
+        )
+
+    if payload is not None:
+        _apply_pm_fill_payload(db, record, payload)
+
+    if not record.inspected_by:
+        record.inspected_by = current_user.full_name
+    if not record.checked_by:
+        record.checked_by = current_user.full_name
+
+    record.submitted_by_user_id = current_user.user_id
+    record.submitted_at = datetime.now().replace(microsecond=0)
+    record.status = "PENDING_ENGINEER_REVIEW"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=f"PM checksheet '{loaded.pm_code}' submitted for Maintenance Engineer review.",
+        pm=_serialize_pm(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 2 — Maintenance Engineer Reviews & Submits to Admin
+#    (PENDING_ENGINEER_REVIEW -> PENDING_ADMIN_APPROVAL)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{pm_identifier}/review",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{pm_identifier}/review",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{pm_identifier}/review",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def engineer_review_pm_checksheet(
+    pm_identifier: str,
+    payload: Optional[PMEngineerReviewRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage2_engineer),
+) -> PMMutationResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    if record.status != "PENDING_ENGINEER_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Stage 2 review requires status 'PENDING_ENGINEER_REVIEW' (Technician must submit Stage 1 first)."
+            ),
+        )
+
+    record.reviewed_by_user_id = current_user.user_id
+    record.reviewed_at = datetime.now().replace(microsecond=0)
+    if payload is not None:
+        if payload.verified_by:
+            record.verified_by = payload.verified_by
+        if payload.engineer_remarks is not None:
+            record.engineer_remarks = payload.engineer_remarks
+    if not record.verified_by:
+        record.verified_by = current_user.full_name
+
+    record.status = "PENDING_ADMIN_APPROVAL"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=(
+            f"PM checksheet '{loaded.pm_code}' reviewed by Maintenance Engineer "
+            "and forwarded to Admin for approval."
+        ),
+        pm=_serialize_pm(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage 3 — Admin Approves & Closes (PENDING_ADMIN_APPROVAL -> CLOSED)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{pm_identifier}/approve",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{pm_identifier}/approve",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{pm_identifier}/approve",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.post(
+    "/{pm_identifier}/close",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{pm_identifier}/close",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{pm_identifier}/close",
+    response_model=PMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def admin_approve_close_pm_checksheet(
+    pm_identifier: str,
+    payload: Optional[PMAdminApproveRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage3_admin),
+) -> PMMutationResponse:
+    record = _get_pm_or_404(db, pm_identifier)
+    if record.status != "PENDING_ADMIN_APPROVAL":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Stage 3 approval requires status 'PENDING_ADMIN_APPROVAL' "
+                "(Technician Stage 1 submission and Maintenance Engineer Stage 2 review must be completed first)."
+            ),
+        )
+
+    now_dt = datetime.now().replace(microsecond=0)
+    record.approved_by_user_id = current_user.user_id
+    record.approved_at = now_dt
+    record.closed_by_user_id = current_user.user_id
+    record.closed_at = now_dt
+    if payload is not None:
+        if payload.verified_by:
+            record.verified_by = payload.verified_by
+        if payload.admin_remarks is not None:
+            record.admin_remarks = payload.admin_remarks
+    record.status = "CLOSED"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_pm_or_404(db, str(record.pm_id))
+    return PMMutationResponse(
+        success=True,
+        message=f"PM checksheet '{loaded.pm_code}' approved and closed by Admin.",
+        pm=_serialize_pm(loaded),
+    )
