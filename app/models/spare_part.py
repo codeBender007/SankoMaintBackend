@@ -32,9 +32,15 @@ class SparePart(Base):
 
     PartId = Column(Integer, primary_key=True, autoincrement=True)
     PartName = Column(Unicode(250), nullable=False, index=True)
+    Category = Column("Category", Unicode(100), nullable=True)
+    UOM = Column("UOM", Unicode(50), nullable=True)
     AvailableStock = Column(Integer, nullable=False, server_default=text("0"))
     MinStock = Column(Integer, nullable=False, server_default=text("0"))
     MaxStock = Column(Integer, nullable=False, server_default=text("0"))
+    ReorderLevel = Column("ReorderLevel", Integer, nullable=True)
+    LeadTime = Column("LeadTime", Unicode(100), nullable=True)
+    StorageLocation = Column("StorageLocation", Unicode(200), nullable=True)
+    Remark = Column("Remark", UnicodeText, nullable=True)
     Status = Column(
         Unicode(50),
         nullable=False,

@@ -1,3 +1,4 @@
+from datetime import datetime
 import math
 from typing import Optional
 
@@ -38,21 +39,83 @@ _require_edit_spare_parts = require_permission("inventory.edit_spare_parts")
 # ---------------------------------------------------------------------------
 
 
+_DATE_ONLY_FORMATS = (
+    "%Y-%m-%d",
+    "%d.%m.%Y",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+)
+
+
+def _parse_date_range_bound(raw: Optional[str], *, is_end: bool, param_name: str) -> Optional[datetime]:
+    """
+    Parse a date-range filter bound accepting either YYYY-MM-DD (inclusive start
+    00:00:00 or end 23:59:59) or an ISO datetime string.
+    """
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+
+    for fmt in _DATE_ONLY_FORMATS:
+        try:
+            d = datetime.strptime(cleaned, fmt).date()
+            return datetime(
+                d.year,
+                d.month,
+                d.day,
+                23 if is_end else 0,
+                59 if is_end else 0,
+                59 if is_end else 0,
+            )
+        except ValueError:
+            continue
+
+    try:
+        iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso_candidate)
+        return parsed.replace(tzinfo=None)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Invalid {param_name} format: '{raw}'. "
+                "Expected YYYY-MM-DD or ISO datetime (YYYY-MM-DDTHH:MM:SS)."
+            ),
+        )
+
+
 def _serialize_spare_part(item: SparePart) -> SparePartOut:
     return SparePartOut(
         PartId=item.PartId,
         PartName=item.PartName,
+        Category=item.Category,
+        UOM=item.UOM,
         AvailableStock=item.AvailableStock,
         MinStock=item.MinStock,
         MaxStock=item.MaxStock,
+        ReorderLevel=item.ReorderLevel,
+        LeadTime=item.LeadTime,
+        StorageLocation=item.StorageLocation,
+        Remark=item.Remark,
         Status=item.Status,
         CreatedAt=item.CreatedAt,
         UpdatedAt=item.UpdatedAt,
         partId=item.PartId,
         partName=item.PartName,
+        category=item.Category,
+        uom=item.UOM,
         availableStock=item.AvailableStock,
         minStockLevel=item.MinStock,
         maxStockLevel=item.MaxStock,
+        reorderLevel=item.ReorderLevel,
+        reorder_level=item.ReorderLevel,
+        leadTime=item.LeadTime,
+        lead_time=item.LeadTime,
+        storageLocation=item.StorageLocation,
+        storage_location=item.StorageLocation,
+        remark=item.Remark,
         status=item.Status,
     )
 
@@ -134,9 +197,15 @@ def create_spare_part(
 
     part = SparePart(
         PartName=payload.PartName,
+        Category=payload.Category,
+        UOM=payload.UOM,
         AvailableStock=payload.AvailableStock,
         MinStock=payload.MinStock,
         MaxStock=payload.MaxStock,
+        ReorderLevel=payload.ReorderLevel,
+        LeadTime=payload.LeadTime,
+        StorageLocation=payload.StorageLocation,
+        Remark=payload.Remark,
         Status=resolved_status,
     )
 
@@ -209,10 +278,18 @@ def list_spare_parts(
                 or_(
                     SparePart.PartId == int(cleaned),
                     func.lower(SparePart.PartName).like(pattern),
+                    func.lower(SparePart.Category).like(pattern),
+                    func.lower(SparePart.StorageLocation).like(pattern),
                 )
             )
         else:
-            query = query.filter(func.lower(SparePart.PartName).like(pattern))
+            query = query.filter(
+                or_(
+                    func.lower(SparePart.PartName).like(pattern),
+                    func.lower(SparePart.Category).like(pattern),
+                    func.lower(SparePart.StorageLocation).like(pattern),
+                )
+            )
 
     if (
         status_filter
@@ -265,6 +342,12 @@ def list_spare_part_transactions(
     search: Optional[str] = Query(default=None),
     transaction_type: Optional[str] = Query(default=None),
     part_id: Optional[int] = Query(default=None, ge=1),
+    start_date: Optional[str] = Query(default=None),
+    from_date: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    to_date: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -274,6 +357,26 @@ def list_spare_part_transactions(
 
     if part_id is not None:
         query = query.filter(SparePartTransaction.PartId == part_id)
+
+    raw_start = next(
+        (v for v in (start_date, from_date, date_from) if v is not None and str(v).strip()),
+        None,
+    )
+    raw_end = next(
+        (v for v in (end_date, to_date, date_to) if v is not None and str(v).strip()),
+        None,
+    )
+    start_dt = _parse_date_range_bound(raw_start, is_end=False, param_name="start_date")
+    end_dt = _parse_date_range_bound(raw_end, is_end=True, param_name="end_date")
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="start_date cannot be after end_date.",
+        )
+    if start_dt is not None:
+        query = query.filter(SparePartTransaction.transaction_date >= start_dt)
+    if end_dt is not None:
+        query = query.filter(SparePartTransaction.transaction_date <= end_dt)
 
     if (
         transaction_type
@@ -403,6 +506,17 @@ def update_spare_part(
 
     if "PartName" in fields_set and payload.PartName is not None:
         part.PartName = payload.PartName
+
+    for optional_attr in (
+        "Category",
+        "UOM",
+        "ReorderLevel",
+        "LeadTime",
+        "StorageLocation",
+        "Remark",
+    ):
+        if optional_attr in fields_set:
+            setattr(part, optional_attr, getattr(payload, optional_attr))
 
     part.AvailableStock = eff_available
     part.MinStock = eff_min

@@ -79,12 +79,39 @@ def _clean_part_name(value: Any) -> str:
     return cleaned
 
 
+def _clean_optional_text(value: Any, max_length: Optional[int] = None) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if max_length is not None and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length]
+    return cleaned
+
+
+def _parse_optional_non_negative_int(value: Any, field_label: str) -> Optional[int]:
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    return _parse_non_negative_int(value, field_label)
+
+
 class SparePartCreate(BaseModel):
     PartName: str = Field(
         ...,
         min_length=1,
         max_length=250,
         validation_alias=AliasChoices("PartName", "part_name", "partName"),
+    )
+    Category: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        validation_alias=AliasChoices("Category", "category"),
+    )
+    UOM: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        validation_alias=AliasChoices("UOM", "uom"),
     )
     AvailableStock: int = Field(
         default=0,
@@ -107,6 +134,29 @@ class SparePartCreate(BaseModel):
             "MaxStock", "max_stock", "maxStock", "maxStockLevel"
         ),
     )
+    ReorderLevel: Optional[int] = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices(
+            "ReorderLevel", "reorderLevel", "reorder_level"
+        ),
+    )
+    LeadTime: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        validation_alias=AliasChoices("LeadTime", "leadTime", "lead_time"),
+    )
+    StorageLocation: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        validation_alias=AliasChoices(
+            "StorageLocation", "storageLocation", "storage_location"
+        ),
+    )
+    Remark: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("Remark", "remark", "remarks"),
+    )
     Status: Optional[SparePartStatus] = Field(
         default=None,
         validation_alias=AliasChoices("Status", "status"),
@@ -118,6 +168,31 @@ class SparePartCreate(BaseModel):
     @classmethod
     def validate_part_name(cls, value: Any) -> str:
         return _clean_part_name(value)
+
+    @field_validator("Category", "LeadTime", mode="before")
+    @classmethod
+    def validate_text_100(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=100)
+
+    @field_validator("UOM", mode="before")
+    @classmethod
+    def validate_uom(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=50)
+
+    @field_validator("StorageLocation", mode="before")
+    @classmethod
+    def validate_storage_location(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=200)
+
+    @field_validator("Remark", mode="before")
+    @classmethod
+    def validate_remark(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value)
+
+    @field_validator("ReorderLevel", mode="before")
+    @classmethod
+    def validate_reorder_level(cls, value: Any) -> Optional[int]:
+        return _parse_optional_non_negative_int(value, "ReorderLevel")
 
     @field_validator("AvailableStock", mode="before")
     @classmethod
@@ -159,6 +234,16 @@ class SparePartUpdate(BaseModel):
         max_length=250,
         validation_alias=AliasChoices("PartName", "part_name", "partName"),
     )
+    Category: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        validation_alias=AliasChoices("Category", "category"),
+    )
+    UOM: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        validation_alias=AliasChoices("UOM", "uom"),
+    )
     AvailableStock: Optional[int] = Field(
         default=None,
         ge=0,
@@ -180,6 +265,29 @@ class SparePartUpdate(BaseModel):
             "MaxStock", "max_stock", "maxStock", "maxStockLevel"
         ),
     )
+    ReorderLevel: Optional[int] = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices(
+            "ReorderLevel", "reorderLevel", "reorder_level"
+        ),
+    )
+    LeadTime: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        validation_alias=AliasChoices("LeadTime", "leadTime", "lead_time"),
+    )
+    StorageLocation: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        validation_alias=AliasChoices(
+            "StorageLocation", "storageLocation", "storage_location"
+        ),
+    )
+    Remark: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("Remark", "remark", "remarks"),
+    )
     Status: Optional[SparePartStatus] = Field(
         default=None,
         validation_alias=AliasChoices("Status", "status"),
@@ -193,6 +301,31 @@ class SparePartUpdate(BaseModel):
         if value is None:
             return None
         return _clean_part_name(value)
+
+    @field_validator("Category", "LeadTime", mode="before")
+    @classmethod
+    def validate_text_100(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=100)
+
+    @field_validator("UOM", mode="before")
+    @classmethod
+    def validate_uom(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=50)
+
+    @field_validator("StorageLocation", mode="before")
+    @classmethod
+    def validate_storage_location(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value, max_length=200)
+
+    @field_validator("Remark", mode="before")
+    @classmethod
+    def validate_remark(cls, value: Any) -> Optional[str]:
+        return _clean_optional_text(value)
+
+    @field_validator("ReorderLevel", mode="before")
+    @classmethod
+    def validate_reorder_level(cls, value: Any) -> Optional[int]:
+        return _parse_optional_non_negative_int(value, "ReorderLevel")
 
     @field_validator("AvailableStock", mode="before")
     @classmethod
@@ -235,19 +368,34 @@ class SparePartOut(BaseModel):
     # Canonical DB column names
     PartId: int
     PartName: str
+    Category: Optional[str] = None
+    UOM: Optional[str] = None
     AvailableStock: int
     MinStock: int
     MaxStock: int
+    ReorderLevel: Optional[int] = None
+    LeadTime: Optional[str] = None
+    StorageLocation: Optional[str] = None
+    Remark: Optional[str] = None
     Status: str
     CreatedAt: Optional[datetime] = None
     UpdatedAt: Optional[datetime] = None
 
-    # Frontend camelCase compatibility keys
+    # Frontend camelCase & snake_case compatibility keys
     partId: int
     partName: str
+    category: Optional[str] = None
+    uom: Optional[str] = None
     availableStock: int
     minStockLevel: int
     maxStockLevel: int
+    reorderLevel: Optional[int] = None
+    reorder_level: Optional[int] = None
+    leadTime: Optional[str] = None
+    lead_time: Optional[str] = None
+    storageLocation: Optional[str] = None
+    storage_location: Optional[str] = None
+    remark: Optional[str] = None
     status: str
 
 
