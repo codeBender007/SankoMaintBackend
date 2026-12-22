@@ -33,6 +33,7 @@ from app.schemas.inspection import (
     InspectionObservationIn,
     InspectionObservationOut,
     InspectionOut,
+    InspectionRejectRequest,
     InspectionScheduleUpdate,
     InspectionSingleResponse,
     InspectionUserRef,
@@ -42,7 +43,7 @@ router = APIRouter(prefix="/api/inspections", tags=["Machine Inspections (STD/MN
 
 _CODE_SEQ_RE = re.compile(r"(\d+)$")
 
-_STAGE1_ALLOWED_STATUSES = {"OPEN", "DRAFT", "IN_PROGRESS"}
+_STAGE1_ALLOWED_STATUSES = {"OPEN", "DRAFT", "IN_PROGRESS", "REJECTED"}
 
 _STATUS_DISPLAY_MAP = {
     "OPEN": "Open",
@@ -50,6 +51,7 @@ _STATUS_DISPLAY_MAP = {
     "IN_PROGRESS": "In Progress",
     "PENDING_ENGINEER_REVIEW": "Pending Engineer Review",
     "PENDING_ADMIN_APPROVAL": "Pending Admin Approval",
+    "REJECTED": "Rejected",
     "CLOSED": "Approved & Closed",
 }
 
@@ -62,6 +64,8 @@ _STATUS_QUERY_ALIAS_MAP = {
     "pending engineer review": "PENDING_ENGINEER_REVIEW",
     "pending_admin_approval": "PENDING_ADMIN_APPROVAL",
     "pending admin approval": "PENDING_ADMIN_APPROVAL",
+    "rejected": "REJECTED",
+    "rework required": "REJECTED",
     "approved": "CLOSED",
     "closed": "CLOSED",
     "approved & closed": "CLOSED",
@@ -176,6 +180,23 @@ def _require_inspection_stage3_admin(
     )
 
 
+def _require_inspection_rejector(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Allow Maintenance Engineer (at Stage 2) or Admin (at Stage 3) ONLY to reject."""
+    if _is_admin(current_user):
+        return current_user
+    if _is_maintenance_engineer(current_user) and _has_any_permission(
+        db, current_user, ("inspections.engineer_review",)
+    ):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only a Maintenance Engineer (Stage 2) or Admin (Stage 3) can reject an Inspection checksheet.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
@@ -232,6 +253,13 @@ def _serialize_inspection(item: InspectionCheckSheet) -> InspectionOut:
         for o in sorted(item.observations or [], key=lambda x: x.obs_id)
     ]
 
+    rejection_reason: Optional[str] = None
+    if item.status == "REJECTED":
+        if item.reviewed_by_user_id is None and item.admin_remarks:
+            rejection_reason = item.admin_remarks
+        else:
+            rejection_reason = item.engineer_remarks or item.admin_remarks
+
     return InspectionOut(
         inspection_id=item.inspection_id,
         inspection_code=item.inspection_code,
@@ -271,6 +299,7 @@ def _serialize_inspection(item: InspectionCheckSheet) -> InspectionOut:
         closed_by_user=_serialize_user_ref(item.closed_by_user),
         closed_at=item.closed_at,
         admin_remarks=item.admin_remarks,
+        rejection_reason=rejection_reason,
         daily_entries=daily_entries_out,
         observations=observations_out,
         created_at=item.created_at,
@@ -838,7 +867,7 @@ def submit_inspection_checksheet(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 f"Inspection checksheet '{record.inspection_code}' is currently '{record.status}'. "
-                "Only OPEN, DRAFT, or IN_PROGRESS checksheets can be submitted by Technician."
+                "Only OPEN, DRAFT, IN_PROGRESS, or REJECTED checksheets can be submitted by Technician."
             ),
         )
 
@@ -1009,5 +1038,106 @@ def admin_approve_close_inspection_checksheet(
     return InspectionMutationResponse(
         success=True,
         message=f"Inspection checksheet '{loaded.inspection_code}' approved and closed by Admin.",
+        inspection=_serialize_inspection(loaded),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Reject Action — Maintenance Engineer (Stage 2) or Admin (Stage 3)
+#    Transitions back to REJECTED so Technician can edit & restart full flow
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{inspection_identifier}/reject",
+    response_model=InspectionMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/{inspection_identifier}/reject",
+    response_model=InspectionMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/{inspection_identifier}/reject",
+    response_model=InspectionMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def reject_inspection_checksheet(
+    inspection_identifier: str,
+    payload: Optional[InspectionRejectRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_inspection_rejector),
+) -> InspectionMutationResponse:
+    record = _get_inspection_or_404(db, inspection_identifier)
+    now_dt = datetime.now().replace(microsecond=0)
+    reason = payload.rejection_reason if payload is not None else None
+
+    if _is_admin(current_user):
+        if record.status != "PENDING_ADMIN_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Inspection checksheet '{record.inspection_code}' is currently '{record.status}'. "
+                    "Admin can only reject checksheets in 'PENDING_ADMIN_APPROVAL' status."
+                ),
+            )
+        final_reason = reason or "Rejected by Admin."
+        record.status = "REJECTED"
+        record.admin_remarks = final_reason
+        # Clear prior Stage 2 review & Stage 3 approval stamps so Technician -> Engineer -> Admin restarts cleanly
+        record.reviewed_by_user_id = None
+        record.reviewed_at = None
+        record.approved_by = None
+        record.approved_by_user_id = None
+        record.approved_at = None
+        record.closed_by_user_id = None
+        record.closed_at = None
+        rejected_by_label = "Admin"
+    else:
+        # Maintenance Engineer reject at Stage 2
+        if record.status != "PENDING_ENGINEER_REVIEW":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Inspection checksheet '{record.inspection_code}' is currently '{record.status}'. "
+                    "Maintenance Engineer can only reject checksheets in 'PENDING_ENGINEER_REVIEW' status."
+                ),
+            )
+        final_reason = reason or "Rejected by Maintenance Engineer."
+        record.status = "REJECTED"
+        record.reviewed_by_user_id = current_user.user_id
+        record.reviewed_at = now_dt
+        record.engineer_remarks = final_reason
+        record.admin_remarks = None
+        rejected_by_label = "Maintenance Engineer"
+
+    record.updated_at = func.sysdatetime()
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        err_text = str(exc.orig or exc)
+        if "CHK_InspectionCheckSheets_status" in err_text or "CHECK constraint" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Database CHECK constraint 'CHK_InspectionCheckSheets_status' on dbo.InspectionCheckSheets "
+                    "does not yet allow status 'REJECTED'. Please run the ALTER TABLE script in SSMS."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to reject Inspection checksheet due to a database constraint ({err_text}).",
+        )
+
+    loaded = _get_inspection_or_404(db, str(record.inspection_id))
+    return InspectionMutationResponse(
+        success=True,
+        message=(
+            f"Inspection checksheet '{loaded.inspection_code}' rejected by {rejected_by_label}. "
+            "Returned to Technician for revision and resubmission."
+        ),
         inspection=_serialize_inspection(loaded),
     )

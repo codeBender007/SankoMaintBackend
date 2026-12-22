@@ -30,7 +30,7 @@ class PMCheckSheet(Base):
             name="CHK_PMCheckSheets_month_code",
         ),
         CheckConstraint(
-            "status IN ('OPEN', 'DRAFT', 'IN_PROGRESS', 'PENDING_ENGINEER_REVIEW', 'PENDING_ADMIN_APPROVAL', 'CLOSED')",
+            "status IN ('OPEN', 'DRAFT', 'IN_PROGRESS', 'PENDING_ENGINEER_REVIEW', 'PENDING_ADMIN_APPROVAL', 'REJECTED', 'CLOSED')",
             name="CHK_PMCheckSheets_status",
         ),
         {"schema": "dbo"},

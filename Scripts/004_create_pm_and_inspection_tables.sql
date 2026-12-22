@@ -82,6 +82,7 @@ BEGIN
                 N'IN_PROGRESS',
                 N'PENDING_ENGINEER_REVIEW',
                 N'PENDING_ADMIN_APPROVAL',
+                N'REJECTED',
                 N'CLOSED'
             )
         ),
@@ -290,6 +291,7 @@ BEGIN
                 N'IN_PROGRESS',
                 N'PENDING_ENGINEER_REVIEW',
                 N'PENDING_ADMIN_APPROVAL',
+                N'REJECTED',
                 N'CLOSED'
             )
         ),

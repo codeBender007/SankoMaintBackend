@@ -28,7 +28,7 @@ class InspectionCheckSheet(Base):
             name="CHK_InspectionCheckSheets_frequency",
         ),
         CheckConstraint(
-            "status IN ('OPEN', 'DRAFT', 'IN_PROGRESS', 'PENDING_ENGINEER_REVIEW', 'PENDING_ADMIN_APPROVAL', 'CLOSED')",
+            "status IN ('OPEN', 'DRAFT', 'IN_PROGRESS', 'PENDING_ENGINEER_REVIEW', 'PENDING_ADMIN_APPROVAL', 'REJECTED', 'CLOSED')",
             name="CHK_InspectionCheckSheets_status",
         ),
         {"schema": "dbo"},

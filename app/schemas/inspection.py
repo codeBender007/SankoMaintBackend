@@ -10,6 +10,7 @@ InspectionStatusType = Literal[
     "IN_PROGRESS",
     "PENDING_ENGINEER_REVIEW",
     "PENDING_ADMIN_APPROVAL",
+    "REJECTED",
     "CLOSED",
 ]
 InspectionFrequencyType = Literal["Daily", "Weekly", "Monthly"]
@@ -523,6 +524,31 @@ class InspectionAdminApproveRequest(BaseModel):
         return _clean_text(value)
 
 
+class InspectionRejectRequest(BaseModel):
+    """Maintenance Engineer (Stage 2) or Admin (Stage 3) rejection request."""
+
+    rejection_reason: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "rejection_reason",
+            "rejectionReason",
+            "reason",
+            "remarks",
+            "engineer_remarks",
+            "engineerRemarks",
+            "admin_remarks",
+            "adminRemarks",
+        ),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("rejection_reason", mode="before")
+    @classmethod
+    def validate_reason(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
 # ---------------------------------------------------------------------------
 # Output / Response Schemas
 # ---------------------------------------------------------------------------
@@ -619,6 +645,7 @@ class InspectionOut(BaseModel):
     closed_by_user: Optional[InspectionUserRef] = None
     closed_at: Optional[datetime] = None
     admin_remarks: Optional[str] = None
+    rejection_reason: Optional[str] = None
 
     # Normalized Child Tables
     daily_entries: list[InspectionDailyEntryOut] = Field(default_factory=list)
