@@ -875,6 +875,10 @@ class DailyPMCreate(BaseModel):
         default=None,
         validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
     )
+    revisions: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
+    )
     prepared_by: Optional[str] = Field(
         default=None,
         max_length=150,
@@ -1026,10 +1030,28 @@ class DailyPMFillSubmitRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
     )
+    revisions: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
+    )
+    rev_no: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("rev_no", "revNo"),
+    )
+    rev_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("rev_date", "revDate"),
+    )
     prepared_by: Optional[str] = Field(
         default=None,
         max_length=150,
         validation_alias=AliasChoices("prepared_by", "preparedBy"),
+    )
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
     )
     technician_remarks: Optional[str] = Field(
         default=None,
@@ -1038,9 +1060,19 @@ class DailyPMFillSubmitRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    @field_validator("prepared_by", mode="before")
+    @field_validator("rev_no", mode="before")
     @classmethod
-    def validate_prepared_by(cls, value: Any) -> Optional[str]:
+    def validate_rev_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=150)
 
     @field_validator("technician_remarks", mode="before")
@@ -1110,6 +1142,7 @@ class DailyPMOut(BaseModel):
     frequency: str
     entries_data: Optional[Any] = None
     observations_data: Optional[Any] = None
+    revisions: Optional[Any] = None
     prepared_by: Optional[str] = None
     approved_by: Optional[str] = None
 

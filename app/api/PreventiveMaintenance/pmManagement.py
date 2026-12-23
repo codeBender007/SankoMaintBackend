@@ -578,6 +578,72 @@ def _deserialize_json_col(raw: Optional[str]) -> Optional[Any]:
         return raw
 
 
+def _extract_revisions(entries_obj: Any) -> Optional[Any]:
+    if isinstance(entries_obj, dict) and "revisions" in entries_obj:
+        return entries_obj.get("revisions")
+    return None
+
+
+def _merge_revisions_into_entries(entries_obj: Any, revisions_val: Any) -> Any:
+    if revisions_val is None:
+        return entries_obj
+    if entries_obj is None:
+        return {"revisions": revisions_val}
+    if isinstance(entries_obj, dict):
+        return {**entries_obj, "revisions": revisions_val}
+    if isinstance(entries_obj, list):
+        return {"daily_entries": entries_obj, "revisions": revisions_val}
+    return entries_obj
+
+
+def _apply_daily_pm_fill_fields(
+    record: DailyPMCheckSheet,
+    payload: DailyPMFillSubmitRequest,
+    *,
+    ignore_none_collections: bool = False,
+) -> None:
+    fields_set = payload.model_fields_set
+    existing_entries = _deserialize_json_col(record.entries_data)
+    existing_revisions = _extract_revisions(existing_entries)
+
+    entries_updated = False
+    next_entries = existing_entries
+
+    if "entries_data" in fields_set and (not ignore_none_collections or payload.entries_data is not None):
+        next_entries = payload.entries_data
+        entries_updated = True
+
+    if "revisions" in fields_set and payload.revisions is not None:
+        next_entries = _merge_revisions_into_entries(next_entries, payload.revisions)
+        entries_updated = True
+    elif (
+        entries_updated
+        and existing_revisions is not None
+        and isinstance(next_entries, dict)
+        and "revisions" not in next_entries
+    ):
+        next_entries = {**next_entries, "revisions": existing_revisions}
+
+    if entries_updated:
+        record.entries_data = _serialize_json_col(next_entries)
+
+    if "observations_data" in fields_set and (
+        not ignore_none_collections or payload.observations_data is not None
+    ):
+        record.observations_data = _serialize_json_col(payload.observations_data)
+
+    if payload.rev_no is not None:
+        record.rev_no = payload.rev_no
+    if "rev_date" in fields_set and payload.rev_date is not None:
+        record.rev_date = payload.rev_date
+    if payload.prepared_by is not None:
+        record.prepared_by = payload.prepared_by
+    if payload.approved_by is not None:
+        record.approved_by = payload.approved_by
+    if payload.technician_remarks is not None:
+        record.technician_remarks = payload.technician_remarks
+
+
 def _serialize_daily_pm(
     item: DailyPMCheckSheet,
     *,
@@ -585,6 +651,7 @@ def _serialize_daily_pm(
 ) -> DailyPMOut:
     machine = item.machine
     sub_machine = item.sub_machine
+    entries_obj = _deserialize_json_col(item.entries_data)
 
     rejection_reason: Optional[str] = None
     if item.status == "REJECTED":
@@ -608,8 +675,9 @@ def _serialize_daily_pm(
         month_year=item.month_year,
         scheduled_date=scheduled_date,
         frequency=item.frequency,
-        entries_data=_deserialize_json_col(item.entries_data),
+        entries_data=entries_obj,
         observations_data=_deserialize_json_col(item.observations_data),
+        revisions=_extract_revisions(entries_obj),
         prepared_by=item.prepared_by,
         approved_by=item.approved_by,
         status=item.status,
@@ -747,7 +815,8 @@ def create_daily_pm_checksheet(
 
     seq_by_year: dict[int, int] = {}
     created_records: list[tuple[DailyPMCheckSheet, Optional[date]]] = []
-    serialized_entries = _serialize_json_col(payload.entries_data)
+    initial_entries = _merge_revisions_into_entries(payload.entries_data, payload.revisions)
+    serialized_entries = _serialize_json_col(initial_entries)
     serialized_observations = _serialize_json_col(payload.observations_data)
 
     try:
@@ -1004,15 +1073,7 @@ def fill_daily_pm_checksheet(
             ),
         )
 
-    fields_set = payload.model_fields_set
-    if "entries_data" in fields_set:
-        record.entries_data = _serialize_json_col(payload.entries_data)
-    if "observations_data" in fields_set:
-        record.observations_data = _serialize_json_col(payload.observations_data)
-    if payload.prepared_by is not None:
-        record.prepared_by = payload.prepared_by
-    if payload.technician_remarks is not None:
-        record.technician_remarks = payload.technician_remarks
+    _apply_daily_pm_fill_fields(record, payload, ignore_none_collections=False)
 
     record.submitted_by_user_id = current_user.user_id
     record.status = "IN_PROGRESS"
@@ -1059,15 +1120,7 @@ def submit_daily_pm_checksheet(
         )
 
     if payload is not None:
-        fields_set = payload.model_fields_set
-        if "entries_data" in fields_set and payload.entries_data is not None:
-            record.entries_data = _serialize_json_col(payload.entries_data)
-        if "observations_data" in fields_set and payload.observations_data is not None:
-            record.observations_data = _serialize_json_col(payload.observations_data)
-        if payload.prepared_by is not None:
-            record.prepared_by = payload.prepared_by
-        if payload.technician_remarks is not None:
-            record.technician_remarks = payload.technician_remarks
+        _apply_daily_pm_fill_fields(record, payload, ignore_none_collections=True)
 
     if not record.prepared_by:
         record.prepared_by = current_user.full_name
