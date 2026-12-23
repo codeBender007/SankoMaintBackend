@@ -1,19 +1,35 @@
 from datetime import date, datetime
+import json
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.api.PreventiveMaintenance.daily_pm_checkpoints import (
+    STD_MNT_F04_CHECKPOINTS,
+)
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.machine import MachineList, SubMachineList
-from app.models.pm import PMCheckItem, PMCheckSheet
+from app.models.pm import DailyPMCheckSheet, PMCheckItem, PMCheckSheet
 from app.models.user import RolePermission, User
 from app.schemas.pm import (
+    DailyPMAdminApproveRequest,
+    DailyPMCheckPointListResponse,
+    DailyPMCheckPointOut,
+    DailyPMCreate,
+    DailyPMDeleteResponse,
+    DailyPMEngineerReviewRequest,
+    DailyPMFillSubmitRequest,
+    DailyPMListResponse,
+    DailyPMMutationResponse,
+    DailyPMOut,
+    DailyPMScheduleUpdate,
+    DailyPMSingleResponse,
     PMAdminApproveRequest,
     PMCheckItemIn,
     PMCheckItemOut,
@@ -30,7 +46,10 @@ from app.schemas.pm import (
     PMUserRef,
 )
 
-router = APIRouter(prefix="/api/pm", tags=["Preventive Maintenance (STD/MNT/F06)"])
+router = APIRouter(
+    prefix="/api/pm",
+    tags=["Preventive Maintenance (STD/MNT/F04 & STD/MNT/F06)"],
+)
 
 _CODE_SEQ_RE = re.compile(r"(\d+)$")
 
@@ -454,6 +473,694 @@ def _upsert_pm_items(
             db.add(new_row)
             existing_by_sno[item.s_no] = new_row
 
+
+# ===========================================================================
+# PART A — Daily / Weekly / Monthly PM Check Sheets (STD/MNT/F04)
+#          Table: dbo.DailyPMCheckSheets  |  Prefix: /api/pm/daily
+#          (Declared BEFORE /{pm_identifier} so static '/daily' routes match first)
+# ===========================================================================
+
+
+def _serialize_json_col(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _deserialize_json_col(raw: Optional[str]) -> Optional[Any]:
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+
+
+def _serialize_daily_pm(item: DailyPMCheckSheet) -> DailyPMOut:
+    machine = item.machine
+    sub_machine = item.sub_machine
+
+    rejection_reason: Optional[str] = None
+    if item.status == "REJECTED":
+        if item.reviewed_by_user_id is None and item.admin_remarks:
+            rejection_reason = item.admin_remarks
+        else:
+            rejection_reason = item.engineer_remarks or item.admin_remarks
+
+    return DailyPMOut(
+        daily_pm_id=item.daily_pm_id,
+        pm_code=item.pm_code,
+        doc_no=item.doc_no,
+        rev_no=item.rev_no,
+        rev_date=item.rev_date,
+        machine_id=item.machine_id,
+        machine_name=machine.MachineName if machine else "",
+        main_machine=machine.MainMachine if machine else "",
+        sub_machine_id=item.sub_machine_id,
+        sub_machine_name=sub_machine.MachineName if sub_machine else None,
+        sub_category=sub_machine.SubCategory if sub_machine else None,
+        month_year=item.month_year,
+        frequency=item.frequency,
+        entries_data=_deserialize_json_col(item.entries_data),
+        observations_data=_deserialize_json_col(item.observations_data),
+        prepared_by=item.prepared_by,
+        approved_by=item.approved_by,
+        status=item.status,
+        status_display=_STATUS_DISPLAY_MAP.get(item.status, item.status),
+        created_by_user_id=item.created_by_user_id,
+        created_by_user=_serialize_user_ref(item.created_by_user),
+        assigned_technician_id=item.assigned_technician_id,
+        assigned_technician_user=_serialize_user_ref(item.assigned_technician_user),
+        assigned_engineer_id=item.assigned_engineer_id,
+        assigned_engineer_user=_serialize_user_ref(item.assigned_engineer_user),
+        submitted_by_user_id=item.submitted_by_user_id,
+        submitted_by_user=_serialize_user_ref(item.submitted_by_user),
+        submitted_at=item.submitted_at,
+        technician_remarks=item.technician_remarks,
+        reviewed_by_user_id=item.reviewed_by_user_id,
+        reviewed_by_user=_serialize_user_ref(item.reviewed_by_user),
+        reviewed_at=item.reviewed_at,
+        engineer_remarks=item.engineer_remarks,
+        approved_by_user_id=item.approved_by_user_id,
+        approved_by_user=_serialize_user_ref(item.approved_by_user),
+        approved_at=item.approved_at,
+        closed_by_user_id=item.closed_by_user_id,
+        closed_by_user=_serialize_user_ref(item.closed_by_user),
+        closed_at=item.closed_at,
+        admin_remarks=item.admin_remarks,
+        rejection_reason=rejection_reason,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
+
+
+def _base_daily_pm_query(db: Session):
+    return db.query(DailyPMCheckSheet).options(
+        joinedload(DailyPMCheckSheet.machine),
+        joinedload(DailyPMCheckSheet.sub_machine),
+        joinedload(DailyPMCheckSheet.created_by_user),
+        joinedload(DailyPMCheckSheet.assigned_technician_user),
+        joinedload(DailyPMCheckSheet.assigned_engineer_user),
+        joinedload(DailyPMCheckSheet.submitted_by_user),
+        joinedload(DailyPMCheckSheet.reviewed_by_user),
+        joinedload(DailyPMCheckSheet.approved_by_user),
+        joinedload(DailyPMCheckSheet.closed_by_user),
+    )
+
+
+def _get_daily_pm_or_404(db: Session, identifier: str) -> DailyPMCheckSheet:
+    cleaned = str(identifier or "").strip()
+    query = _base_daily_pm_query(db)
+    record: Optional[DailyPMCheckSheet] = None
+    if cleaned.isdigit():
+        record = query.filter(DailyPMCheckSheet.daily_pm_id == int(cleaned)).first()
+    if record is None:
+        record = query.filter(
+            func.lower(DailyPMCheckSheet.pm_code) == cleaned.lower()
+        ).first()
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Daily PM checksheet '{identifier}' not found.",
+        )
+    return record
+
+
+def _generate_next_daily_pm_code(db: Session, year: int) -> str:
+    prefix = f"DPM-{year}-"
+    existing_codes = (
+        db.query(DailyPMCheckSheet.pm_code)
+        .filter(DailyPMCheckSheet.pm_code.like(f"{prefix}%"))
+        .all()
+    )
+    max_seq = 0
+    for (code,) in existing_codes:
+        if not code:
+            continue
+        match = _CODE_SEQ_RE.search(code)
+        if match:
+            seq = int(match.group(1))
+            if seq > max_seq:
+                max_seq = seq
+    return f"{prefix}{max_seq + 1:03d}"
+
+
+@router.get(
+    "/daily/checkpoints",
+    response_model=DailyPMCheckPointListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_daily_pm_checkpoints(
+    frequency: Optional[str] = Query(default=None),
+    _: User = Depends(_require_pm_view),
+) -> DailyPMCheckPointListResponse:
+    """Read-only official STD/MNT/F04 27 checkpoints template (Daily / Weekly / Monthly)."""
+    rows = STD_MNT_F04_CHECKPOINTS
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        target = frequency.strip().lower()
+        rows = tuple(r for r in rows if r["frequency"].lower() == target)
+    return DailyPMCheckPointListResponse(
+        success=True,
+        doc_no="STD/MNT/F04",
+        total=len(rows),
+        checkpoints=[DailyPMCheckPointOut(**r) for r in rows],
+    )
+
+
+@router.post(
+    "/daily",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_daily_pm_checksheet(
+    payload: DailyPMCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_creator),
+) -> DailyPMMutationResponse:
+    machine, sub_machine = _validate_machine_and_sub_machine(
+        db, payload.machine_id, payload.sub_machine_id
+    )
+    _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+    _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    year_val = int(payload.month_year.split("-", 1)[0])
+    pm_code = _generate_next_daily_pm_code(db, year_val)
+
+    record = DailyPMCheckSheet(
+        pm_code=pm_code,
+        doc_no=payload.doc_no,
+        rev_no=payload.rev_no,
+        rev_date=payload.rev_date,
+        machine_id=machine.MachineId,
+        sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
+        month_year=payload.month_year,
+        frequency=payload.frequency,
+        entries_data=_serialize_json_col(payload.entries_data),
+        observations_data=_serialize_json_col(payload.observations_data),
+        prepared_by=payload.prepared_by,
+        approved_by=payload.approved_by,
+        assigned_technician_id=payload.assigned_technician_id,
+        assigned_engineer_id=payload.assigned_engineer_id,
+        status="OPEN",
+        created_by_user_id=current_user.user_id,
+    )
+
+    try:
+        db.add(record)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to create Daily PM checksheet due to a database constraint ({exc.orig}).",
+        )
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=f"Daily PM checksheet '{loaded.pm_code}' created successfully.",
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.get(
+    "/daily",
+    response_model=DailyPMListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_daily_pm_checksheets(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    machine_id: Optional[int] = Query(default=None, ge=1),
+    month_year: Optional[str] = Query(default=None),
+    frequency: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> DailyPMListResponse:
+    query = _base_daily_pm_query(db)
+
+    if status_filter and status_filter.strip() and status_filter.strip().lower() not in {"all", "all status"}:
+        normalized = _STATUS_QUERY_ALIAS_MAP.get(
+            status_filter.strip().lower(),
+            status_filter.strip().upper(),
+        )
+        query = query.filter(DailyPMCheckSheet.status == normalized)
+
+    if machine_id is not None:
+        query = query.filter(DailyPMCheckSheet.machine_id == machine_id)
+
+    if month_year and month_year.strip():
+        query = query.filter(DailyPMCheckSheet.month_year == month_year.strip())
+
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        query = query.filter(
+            func.lower(DailyPMCheckSheet.frequency) == frequency.strip().lower()
+        )
+
+    if search and search.strip():
+        term = f"%{search.strip().lower()}%"
+        query = query.outerjoin(DailyPMCheckSheet.machine).filter(
+            or_(
+                func.lower(DailyPMCheckSheet.pm_code).like(term),
+                func.lower(DailyPMCheckSheet.doc_no).like(term),
+                func.lower(DailyPMCheckSheet.month_year).like(term),
+                func.lower(MachineList.MachineName).like(term),
+            )
+        )
+
+    total = int(query.count())
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+    offset = (page - 1) * page_size
+
+    rows = (
+        query.order_by(
+            DailyPMCheckSheet.month_year.desc(),
+            DailyPMCheckSheet.daily_pm_id.desc(),
+        )
+        .offset(offset)
+        .limit(page_size)
+        .all()
+    )
+
+    return DailyPMListResponse(
+        success=True,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=[_serialize_daily_pm(r) for r in rows],
+    )
+
+
+@router.get(
+    "/daily/{daily_pm_identifier}",
+    response_model=DailyPMSingleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> DailyPMSingleResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    return DailyPMSingleResponse(success=True, daily_pm=_serialize_daily_pm(record))
+
+
+@router.put(
+    "/daily/{daily_pm_identifier}",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_daily_pm_schedule(
+    daily_pm_identifier: str,
+    payload: DailyPMScheduleUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    if record.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Daily PM checksheet '{record.pm_code}' is already closed and cannot be edited.",
+        )
+
+    fields_set = payload.model_fields_set
+    if "machine_id" in fields_set or "sub_machine_id" in fields_set:
+        target_machine_id = (
+            payload.machine_id
+            if "machine_id" in fields_set and payload.machine_id is not None
+            else record.machine_id
+        )
+        target_sub_id = (
+            payload.sub_machine_id if "sub_machine_id" in fields_set else record.sub_machine_id
+        )
+        machine, sub_machine = _validate_machine_and_sub_machine(
+            db, target_machine_id, target_sub_id
+        )
+        record.machine_id = machine.MachineId
+        record.sub_machine_id = sub_machine.SubMachineId if sub_machine else None
+
+    if "assigned_technician_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+        record.assigned_technician_id = payload.assigned_technician_id
+
+    if "assigned_engineer_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+        record.assigned_engineer_id = payload.assigned_engineer_id
+
+    for attr in ("doc_no", "rev_no", "rev_date", "month_year", "frequency", "prepared_by", "approved_by"):
+        if attr in fields_set:
+            val = getattr(payload, attr)
+            if attr in {"doc_no", "rev_no", "month_year", "frequency"} and val is None:
+                continue
+            setattr(record, attr, val)
+
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=f"Daily PM checksheet '{loaded.pm_code}' updated successfully.",
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.delete(
+    "/daily/{daily_pm_identifier}",
+    response_model=DailyPMDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def delete_daily_pm_schedule(
+    daily_pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> DailyPMDeleteResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    deleted_id = record.daily_pm_id
+    deleted_code = record.pm_code
+    db.delete(record)
+    db.commit()
+    return DailyPMDeleteResponse(
+        success=True,
+        message=f"Daily PM checksheet '{deleted_code}' deleted successfully.",
+        deleted_daily_pm_id=deleted_id,
+        deleted_pm_code=deleted_code,
+    )
+
+
+@router.put(
+    "/daily/{daily_pm_identifier}/fill",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/fill",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def fill_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    payload: DailyPMFillSubmitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    if record.status not in _STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Daily PM checksheet '{record.pm_code}' is in '{record.status}' status "
+                "and cannot be edited in Stage 1."
+            ),
+        )
+
+    fields_set = payload.model_fields_set
+    if "entries_data" in fields_set:
+        record.entries_data = _serialize_json_col(payload.entries_data)
+    if "observations_data" in fields_set:
+        record.observations_data = _serialize_json_col(payload.observations_data)
+    if payload.prepared_by is not None:
+        record.prepared_by = payload.prepared_by
+    if payload.technician_remarks is not None:
+        record.technician_remarks = payload.technician_remarks
+
+    record.submitted_by_user_id = current_user.user_id
+    record.status = "IN_PROGRESS"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=f"Daily PM checksheet '{loaded.pm_code}' progress saved by Technician.",
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.post(
+    "/daily/{daily_pm_identifier}/submit",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/daily/{daily_pm_identifier}/submit",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/submit",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def submit_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    payload: Optional[DailyPMFillSubmitRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    if record.status not in _STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Only OPEN, DRAFT, IN_PROGRESS, or REJECTED checksheets can be submitted by Technician."
+            ),
+        )
+
+    if payload is not None:
+        fields_set = payload.model_fields_set
+        if "entries_data" in fields_set and payload.entries_data is not None:
+            record.entries_data = _serialize_json_col(payload.entries_data)
+        if "observations_data" in fields_set and payload.observations_data is not None:
+            record.observations_data = _serialize_json_col(payload.observations_data)
+        if payload.prepared_by is not None:
+            record.prepared_by = payload.prepared_by
+        if payload.technician_remarks is not None:
+            record.technician_remarks = payload.technician_remarks
+
+    if not record.prepared_by:
+        record.prepared_by = current_user.full_name
+    record.submitted_by_user_id = current_user.user_id
+    record.submitted_at = datetime.now().replace(microsecond=0)
+    record.status = "PENDING_ENGINEER_REVIEW"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=f"Daily PM checksheet '{loaded.pm_code}' submitted for Maintenance Engineer review.",
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.post(
+    "/daily/{daily_pm_identifier}/review",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/daily/{daily_pm_identifier}/review",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/review",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def engineer_review_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    payload: Optional[DailyPMEngineerReviewRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage2_engineer),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    if record.status != "PENDING_ENGINEER_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Stage 2 review requires status 'PENDING_ENGINEER_REVIEW' (Technician must submit Stage 1 first)."
+            ),
+        )
+
+    record.reviewed_by_user_id = current_user.user_id
+    record.reviewed_at = datetime.now().replace(microsecond=0)
+    if payload is not None and payload.engineer_remarks is not None:
+        record.engineer_remarks = payload.engineer_remarks
+    record.status = "PENDING_ADMIN_APPROVAL"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=(
+            f"Daily PM checksheet '{loaded.pm_code}' reviewed by Maintenance Engineer "
+            "and forwarded to Admin for approval."
+        ),
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.post(
+    "/daily/{daily_pm_identifier}/reject",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/daily/{daily_pm_identifier}/reject",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/reject",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def reject_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    payload: Optional[PMRejectRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_rejector),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    now_dt = datetime.now().replace(microsecond=0)
+    reason = payload.rejection_reason if payload is not None else None
+
+    if _is_admin(current_user):
+        if record.status != "PENDING_ADMIN_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                    "Admin can only reject Daily PM checksheets in 'PENDING_ADMIN_APPROVAL' status."
+                ),
+            )
+        final_reason = reason or "Rejected by Admin."
+        record.status = "REJECTED"
+        record.admin_remarks = final_reason
+        record.reviewed_by_user_id = None
+        record.reviewed_at = None
+        record.approved_by = None
+        record.approved_by_user_id = None
+        record.approved_at = None
+        record.closed_by_user_id = None
+        record.closed_at = None
+        rejected_by_label = "Admin"
+    else:
+        if record.status != "PENDING_ENGINEER_REVIEW":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                    "Maintenance Engineer can only reject Daily PM checksheets in 'PENDING_ENGINEER_REVIEW' status."
+                ),
+            )
+        final_reason = reason or "Rejected by Maintenance Engineer."
+        record.status = "REJECTED"
+        record.reviewed_by_user_id = current_user.user_id
+        record.reviewed_at = now_dt
+        record.engineer_remarks = final_reason
+        record.admin_remarks = None
+        rejected_by_label = "Maintenance Engineer"
+
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=(
+            f"Daily PM checksheet '{loaded.pm_code}' rejected by {rejected_by_label}. "
+            "Returned to Technician for revision and resubmission."
+        ),
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+@router.post(
+    "/daily/{daily_pm_identifier}/approve",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/daily/{daily_pm_identifier}/approve",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/approve",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.post(
+    "/daily/{daily_pm_identifier}/close",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/daily/{daily_pm_identifier}/close",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/daily/{daily_pm_identifier}/close",
+    response_model=DailyPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def admin_approve_close_daily_pm_checksheet(
+    daily_pm_identifier: str,
+    payload: Optional[DailyPMAdminApproveRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage3_admin),
+) -> DailyPMMutationResponse:
+    record = _get_daily_pm_or_404(db, daily_pm_identifier)
+    if record.status != "PENDING_ADMIN_APPROVAL":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
+                "Stage 3 approval requires status 'PENDING_ADMIN_APPROVAL' "
+                "(Technician Stage 1 submission and Maintenance Engineer Stage 2 review must be completed first)."
+            ),
+        )
+
+    now_dt = datetime.now().replace(microsecond=0)
+    record.approved_by_user_id = current_user.user_id
+    record.approved_at = now_dt
+    record.closed_by_user_id = current_user.user_id
+    record.closed_at = now_dt
+    if payload is not None and payload.approved_by:
+        record.approved_by = payload.approved_by
+    elif not record.approved_by:
+        record.approved_by = current_user.full_name
+    if payload is not None and payload.admin_remarks is not None:
+        record.admin_remarks = payload.admin_remarks
+    record.status = "CLOSED"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    return DailyPMMutationResponse(
+        success=True,
+        message=f"Daily PM checksheet '{loaded.pm_code}' approved and closed by Admin.",
+        daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+# ===========================================================================
+# PART B — Quarterly / Half-Yearly / Yearly PM Check Sheets (STD/MNT/F06)
+#          Tables: dbo.PMCheckSheets + dbo.PMCheckItems  |  Prefix: /api/pm
+# ===========================================================================
 
 # ---------------------------------------------------------------------------
 # 1. Create / Schedule PM CheckSheet (Admin & Maintenance Engineer ONLY)

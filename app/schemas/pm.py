@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
@@ -751,4 +752,379 @@ class PMDeleteResponse(BaseModel):
     success: bool = True
     message: str
     deleted_pm_id: int
+    deleted_pm_code: str
+
+
+# ===========================================================================
+# Daily / Weekly / Monthly PM Check Sheets (STD/MNT/F04 -> dbo.DailyPMCheckSheets)
+# ===========================================================================
+
+DailyPMFrequencyType = Literal["Daily", "Weekly", "Monthly"]
+_MONTH_YEAR_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _normalize_daily_pm_frequency(value: Any) -> str:
+    if value is None or str(value).strip() == "":
+        return "Daily"
+    key = str(value).strip().lower()
+    mapping = {"daily": "Daily", "weekly": "Weekly", "monthly": "Monthly"}
+    if key in mapping:
+        return mapping[key]
+    raise ValueError("frequency must be one of: Daily, Weekly, Monthly.")
+
+
+def _normalize_month_year(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%Y-%m")
+    text_val = str(value or "").strip()
+    if not text_val:
+        raise ValueError("month_year is required (format YYYY-MM).")
+    if _MONTH_YEAR_RE.match(text_val):
+        return text_val
+    parsed = _parse_optional_date(text_val)
+    if parsed is not None:
+        return parsed.strftime("%Y-%m")
+    raise ValueError(f"Invalid month_year '{value}'. Expected YYYY-MM (e.g. '2026-11').")
+
+
+class DailyPMCheckPointOut(BaseModel):
+    s_no: int
+    check_point: str
+    where_to_check_spec: str
+    how_to_check: str
+    reaction_plan: str
+    frequency: DailyPMFrequencyType
+
+
+class DailyPMCheckPointListResponse(BaseModel):
+    success: bool = True
+    doc_no: str = "STD/MNT/F04"
+    total: int
+    checkpoints: list[DailyPMCheckPointOut] = Field(default_factory=list)
+
+
+class DailyPMCreate(BaseModel):
+    """Create a STD/MNT/F04 Daily/Weekly/Monthly PM CheckSheet (Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("machine_id", "machineId", "MachineId"),
+    )
+    sub_machine_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"),
+    )
+    doc_no: str = Field(
+        default="STD/MNT/F04",
+        max_length=50,
+        validation_alias=AliasChoices("doc_no", "docNo"),
+    )
+    rev_no: str = Field(
+        default="00",
+        max_length=20,
+        validation_alias=AliasChoices("rev_no", "revNo"),
+    )
+    rev_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("rev_date", "revDate"),
+    )
+    month_year: str = Field(
+        ...,
+        validation_alias=AliasChoices("month_year", "monthYear", "scheduled_date", "scheduledDate", "date"),
+    )
+    frequency: DailyPMFrequencyType = Field(
+        default="Daily",
+        validation_alias=AliasChoices("frequency", "Frequency"),
+    )
+    entries_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("entries_data", "entriesData", "daily_entries", "dailyEntries", "marks"),
+    )
+    observations_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
+    )
+    prepared_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("prepared_by", "preparedBy"),
+    )
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
+    )
+    assigned_technician_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"),
+    )
+    assigned_engineer_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", mode="before")
+    @classmethod
+    def validate_machine_id(cls, value: Any) -> int:
+        parsed = _parse_optional_int_id(value)
+        if parsed is None or parsed < 1:
+            raise ValueError("Valid machine_id is required.")
+        return parsed
+
+    @field_validator("sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_optional_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> str:
+        return _clean_text(value, max_length=50) or "STD/MNT/F04"
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> str:
+        return _clean_text(value, max_length=20) or "00"
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("month_year", mode="before")
+    @classmethod
+    def validate_month_year(cls, value: Any) -> str:
+        return _normalize_month_year(value)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> str:
+        return _normalize_daily_pm_frequency(value)
+
+    @field_validator("prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+
+class DailyPMScheduleUpdate(BaseModel):
+    """Update Daily/Weekly/Monthly PM CheckSheet schedule/header (Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("machine_id", "machineId", "MachineId"))
+    sub_machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"))
+    doc_no: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("doc_no", "docNo"))
+    rev_no: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("rev_no", "revNo"))
+    rev_date: Optional[date] = Field(default=None, validation_alias=AliasChoices("rev_date", "revDate"))
+    month_year: Optional[str] = Field(default=None, validation_alias=AliasChoices("month_year", "monthYear"))
+    frequency: Optional[DailyPMFrequencyType] = Field(default=None, validation_alias=AliasChoices("frequency", "Frequency"))
+    prepared_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("prepared_by", "preparedBy"))
+    approved_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("approved_by", "approvedBy"))
+    assigned_technician_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"))
+    assigned_engineer_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"))
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", "sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("month_year", mode="before")
+    @classmethod
+    def validate_month_year(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_month_year(value)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_daily_pm_frequency(value)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+
+class DailyPMFillSubmitRequest(BaseModel):
+    """Stage 1 — Technician fills Days 1..31 entries_data & observations_data and saves or submits."""
+
+    entries_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("entries_data", "entriesData", "daily_entries", "dailyEntries", "marks"),
+    )
+    observations_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
+    )
+    prepared_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("prepared_by", "preparedBy"),
+    )
+    technician_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("technician_remarks", "technicianRemarks", "remarks", "notes"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("prepared_by", mode="before")
+    @classmethod
+    def validate_prepared_by(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("technician_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class DailyPMEngineerReviewRequest(BaseModel):
+    """Stage 2 — Maintenance Engineer reviews Technician-submitted Daily/Weekly/Monthly PM sheet."""
+
+    engineer_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("engineer_remarks", "engineerRemarks", "reviewRemarks", "remarks"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("engineer_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class DailyPMAdminApproveRequest(BaseModel):
+    """Stage 3 — Admin approves & closes reviewed Daily/Weekly/Monthly PM sheet."""
+
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
+    )
+    admin_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("admin_remarks", "adminRemarks", "approvalRemarks", "remarks"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("approved_by", mode="before")
+    @classmethod
+    def validate_approved_by(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("admin_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class DailyPMOut(BaseModel):
+    daily_pm_id: int
+    pm_code: str
+    doc_no: str
+    rev_no: str
+    rev_date: Optional[date] = None
+
+    machine_id: int
+    machine_name: str
+    main_machine: str
+    sub_machine_id: Optional[int] = None
+    sub_machine_name: Optional[str] = None
+    sub_category: Optional[str] = None
+
+    month_year: str
+    frequency: str
+    entries_data: Optional[Any] = None
+    observations_data: Optional[Any] = None
+    prepared_by: Optional[str] = None
+    approved_by: Optional[str] = None
+
+    status: PMStatusType
+    status_display: str
+
+    created_by_user_id: int
+    created_by_user: Optional[PMUserRef] = None
+    assigned_technician_id: Optional[int] = None
+    assigned_technician_user: Optional[PMUserRef] = None
+    assigned_engineer_id: Optional[int] = None
+    assigned_engineer_user: Optional[PMUserRef] = None
+
+    # Stage 1: Technician
+    submitted_by_user_id: Optional[int] = None
+    submitted_by_user: Optional[PMUserRef] = None
+    submitted_at: Optional[datetime] = None
+    technician_remarks: Optional[str] = None
+
+    # Stage 2: Maintenance Engineer
+    reviewed_by_user_id: Optional[int] = None
+    reviewed_by_user: Optional[PMUserRef] = None
+    reviewed_at: Optional[datetime] = None
+    engineer_remarks: Optional[str] = None
+
+    # Stage 3: Admin
+    approved_by_user_id: Optional[int] = None
+    approved_by_user: Optional[PMUserRef] = None
+    approved_at: Optional[datetime] = None
+    closed_by_user_id: Optional[int] = None
+    closed_by_user: Optional[PMUserRef] = None
+    closed_at: Optional[datetime] = None
+    admin_remarks: Optional[str] = None
+    rejection_reason: Optional[str] = None
+
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class DailyPMListResponse(BaseModel):
+    success: bool = True
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[DailyPMOut] = Field(default_factory=list)
+
+
+class DailyPMSingleResponse(BaseModel):
+    success: bool = True
+    daily_pm: DailyPMOut
+
+
+class DailyPMMutationResponse(BaseModel):
+    success: bool = True
+    message: str
+    daily_pm: DailyPMOut
+
+
+class DailyPMDeleteResponse(BaseModel):
+    success: bool = True
+    message: str
+    deleted_daily_pm_id: int
     deleted_pm_code: str

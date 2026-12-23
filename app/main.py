@@ -12,9 +12,6 @@ from app.api.AssetManagement.MachineManagement.rcaManagement import (
 )
 from app.api.AssetManagement.machines import router as machines_router
 from app.api.Auth.auth import router as auth_router
-from app.api.InspectionManagement.inspectionManagement import (
-    router as inspections_router,
-)
 from app.api.InventoryManagement.spareParts import router as spare_parts_router
 from app.api.PreventiveMaintenance.pmManagement import router as pm_router
 from app.api.RolesAndPermissions.roles import router as roles_router
@@ -73,4 +70,3 @@ app.include_router(breakdowns_router)
 app.include_router(rca_router)
 app.include_router(spare_parts_router)
 app.include_router(pm_router)
-app.include_router(inspections_router)
