@@ -1,4 +1,5 @@
-from datetime import date, datetime
+import calendar
+from datetime import date, datetime, timedelta
 import json
 import math
 import re
@@ -52,6 +53,7 @@ router = APIRouter(
 )
 
 _CODE_SEQ_RE = re.compile(r"(\d+)$")
+_MAX_AUTO_SCHEDULE_RECORDS = 500
 
 _STAGE1_ALLOWED_STATUSES = {"OPEN", "DRAFT", "IN_PROGRESS", "REJECTED"}
 
@@ -364,7 +366,80 @@ def _get_pm_or_404(db: Session, identifier: str) -> PMCheckSheet:
     return record
 
 
-def _generate_next_pm_code(db: Session, year: int) -> str:
+def _add_months_clamped(anchor: date, months: int) -> date:
+    """Step forward by calendar months with safe month-end clamping (e.g. Jan 31 + 1m -> Feb 28/29)."""
+    total_months = (anchor.year * 12 + (anchor.month - 1)) + months
+    year, month_zero = divmod(total_months, 12)
+    month = month_zero + 1
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _generate_scheduled_dates(
+    start_date: date, end_date: date, frequency: str
+) -> list[date]:
+    """
+    Generate scheduled PM occurrence dates starting at start_date and stepping
+    by frequency until the next occurrence exceeds end_date.
+    Always includes start_date when start_date <= end_date.
+    """
+    if end_date < start_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="end_date must be greater than or equal to start_date.",
+        )
+
+    freq_key = str(frequency or "").strip().lower()
+    day_steps = {
+        "d": 1,
+        "daily": 1,
+        "w": 7,
+        "weekly": 7,
+    }
+    month_steps = {
+        "m": 1,
+        "monthly": 1,
+        "q": 3,
+        "quarterly": 3,
+        "h": 6,
+        "half-yearly": 6,
+        "half yearly": 6,
+        "half_yearly": 6,
+        "y": 12,
+        "yearly": 12,
+    }
+
+    dates: list[date] = []
+    step_index = 0
+    while True:
+        if freq_key in day_steps:
+            occ = start_date + timedelta(days=day_steps[freq_key] * step_index)
+        elif freq_key in month_steps:
+            occ = _add_months_clamped(start_date, month_steps[freq_key] * step_index)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unsupported frequency '{frequency}' for date-range scheduling.",
+            )
+
+        if occ > end_date:
+            break
+
+        dates.append(occ)
+        step_index += 1
+        if len(dates) > _MAX_AUTO_SCHEDULE_RECORDS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Date range exceeds maximum of {_MAX_AUTO_SCHEDULE_RECORDS} scheduled PM records per request. "
+                    "Please use a shorter date range."
+                ),
+            )
+
+    return dates
+
+
+def _get_max_pm_seq_for_year(db: Session, year: int) -> int:
     prefix = f"PM-{year}-"
     existing_codes = (
         db.query(PMCheckSheet.pm_code)
@@ -380,7 +455,11 @@ def _generate_next_pm_code(db: Session, year: int) -> str:
             seq = int(match.group(1))
             if seq > max_seq:
                 max_seq = seq
-    return f"{prefix}{max_seq + 1:03d}"
+    return max_seq
+
+
+def _generate_next_pm_code(db: Session, year: int) -> str:
+    return f"PM-{year}-{_get_max_pm_seq_for_year(db, year) + 1:03d}"
 
 
 def _validate_machine_and_sub_machine(
@@ -499,7 +578,11 @@ def _deserialize_json_col(raw: Optional[str]) -> Optional[Any]:
         return raw
 
 
-def _serialize_daily_pm(item: DailyPMCheckSheet) -> DailyPMOut:
+def _serialize_daily_pm(
+    item: DailyPMCheckSheet,
+    *,
+    scheduled_date: Optional[date] = None,
+) -> DailyPMOut:
     machine = item.machine
     sub_machine = item.sub_machine
 
@@ -523,6 +606,7 @@ def _serialize_daily_pm(item: DailyPMCheckSheet) -> DailyPMOut:
         sub_machine_name=sub_machine.MachineName if sub_machine else None,
         sub_category=sub_machine.SubCategory if sub_machine else None,
         month_year=item.month_year,
+        scheduled_date=scheduled_date,
         frequency=item.frequency,
         entries_data=_deserialize_json_col(item.entries_data),
         observations_data=_deserialize_json_col(item.observations_data),
@@ -589,7 +673,7 @@ def _get_daily_pm_or_404(db: Session, identifier: str) -> DailyPMCheckSheet:
     return record
 
 
-def _generate_next_daily_pm_code(db: Session, year: int) -> str:
+def _get_max_daily_pm_seq_for_year(db: Session, year: int) -> int:
     prefix = f"DPM-{year}-"
     existing_codes = (
         db.query(DailyPMCheckSheet.pm_code)
@@ -605,7 +689,11 @@ def _generate_next_daily_pm_code(db: Session, year: int) -> str:
             seq = int(match.group(1))
             if seq > max_seq:
                 max_seq = seq
-    return f"{prefix}{max_seq + 1:03d}"
+    return max_seq
+
+
+def _generate_next_daily_pm_code(db: Session, year: int) -> str:
+    return f"DPM-{year}-{_get_max_daily_pm_seq_for_year(db, year) + 1:03d}"
 
 
 @router.get(
@@ -646,30 +734,51 @@ def create_daily_pm_checksheet(
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
 
-    year_val = int(payload.month_year.split("-", 1)[0])
-    pm_code = _generate_next_daily_pm_code(db, year_val)
+    if payload.start_date is not None and payload.end_date is not None:
+        scheduled_dates = _generate_scheduled_dates(
+            payload.start_date, payload.end_date, payload.frequency
+        )
+        occurrences: list[tuple[str, Optional[date]]] = [
+            (occ.strftime("%Y-%m"), occ) for occ in scheduled_dates
+        ]
+    else:
+        single_month_year = payload.month_year or payload.start_date.strftime("%Y-%m")
+        occurrences = [(single_month_year, payload.start_date)]
 
-    record = DailyPMCheckSheet(
-        pm_code=pm_code,
-        doc_no=payload.doc_no,
-        rev_no=payload.rev_no,
-        rev_date=payload.rev_date,
-        machine_id=machine.MachineId,
-        sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
-        month_year=payload.month_year,
-        frequency=payload.frequency,
-        entries_data=_serialize_json_col(payload.entries_data),
-        observations_data=_serialize_json_col(payload.observations_data),
-        prepared_by=payload.prepared_by,
-        approved_by=payload.approved_by,
-        assigned_technician_id=payload.assigned_technician_id,
-        assigned_engineer_id=payload.assigned_engineer_id,
-        status="OPEN",
-        created_by_user_id=current_user.user_id,
-    )
+    seq_by_year: dict[int, int] = {}
+    created_records: list[tuple[DailyPMCheckSheet, Optional[date]]] = []
+    serialized_entries = _serialize_json_col(payload.entries_data)
+    serialized_observations = _serialize_json_col(payload.observations_data)
 
     try:
-        db.add(record)
+        for month_year_val, occ_date in occurrences:
+            year_val = int(month_year_val.split("-", 1)[0])
+            if year_val not in seq_by_year:
+                seq_by_year[year_val] = _get_max_daily_pm_seq_for_year(db, year_val)
+            seq_by_year[year_val] += 1
+            pm_code = f"DPM-{year_val}-{seq_by_year[year_val]:03d}"
+
+            record = DailyPMCheckSheet(
+                pm_code=pm_code,
+                doc_no=payload.doc_no,
+                rev_no=payload.rev_no,
+                rev_date=payload.rev_date,
+                machine_id=machine.MachineId,
+                sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
+                month_year=month_year_val,
+                frequency=payload.frequency,
+                entries_data=serialized_entries,
+                observations_data=serialized_observations,
+                prepared_by=payload.prepared_by,
+                approved_by=payload.approved_by,
+                assigned_technician_id=payload.assigned_technician_id,
+                assigned_engineer_id=payload.assigned_engineer_id,
+                status="OPEN",
+                created_by_user_id=current_user.user_id,
+            )
+            db.add(record)
+            created_records.append((record, occ_date))
+
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -678,11 +787,26 @@ def create_daily_pm_checksheet(
             detail=f"Unable to create Daily PM checksheet due to a database constraint ({exc.orig}).",
         )
 
-    loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
+    loaded_items = [
+        _serialize_daily_pm(
+            _get_daily_pm_or_404(db, str(rec.daily_pm_id)),
+            scheduled_date=occ_date,
+        )
+        for rec, occ_date in created_records
+    ]
+    occ_dates_out = [occ for _, occ in created_records if occ is not None]
+    msg = (
+        f"Daily PM checksheet '{loaded_items[0].pm_code}' created successfully."
+        if len(loaded_items) == 1
+        else f"Created {len(loaded_items)} {payload.frequency} PM checksheets successfully."
+    )
     return DailyPMMutationResponse(
         success=True,
-        message=f"Daily PM checksheet '{loaded.pm_code}' created successfully.",
-        daily_pm=_serialize_daily_pm(loaded),
+        message=msg,
+        daily_pm=loaded_items[0],
+        created_count=len(loaded_items),
+        scheduled_dates=occ_dates_out,
+        items=loaded_items,
     )
 
 
@@ -1189,46 +1313,68 @@ def create_pm_checksheet(
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
 
-    pm_code = _generate_next_pm_code(db, payload.date_of_insp.year)
-    month_code = payload.month_code or _MONTH_CODES[payload.date_of_insp.month - 1]
-    model_val = payload.model or machine.Model
+    if payload.start_date is not None and payload.end_date is not None:
+        scheduled_dates = _generate_scheduled_dates(
+            payload.start_date, payload.end_date, payload.frequency
+        )
+    else:
+        scheduled_dates = [payload.date_of_insp or payload.start_date]
 
-    record = PMCheckSheet(
-        pm_code=pm_code,
-        doc_no=payload.doc_no,
-        rev_no=payload.rev_no,
-        rev_date=payload.rev_date,
-        machine_id=machine.MachineId,
-        sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
-        model=model_val,
-        date_of_insp=payload.date_of_insp,
-        inspected_by=payload.inspected_by,
-        start_time=payload.start_time,
-        end_time=payload.end_time,
-        frequency=payload.frequency,
-        month_code=month_code,
-        other_abnormalities=payload.other_abnormalities,
-        nozzle_top=payload.nozzle_top,
-        nozzle_bottom=payload.nozzle_bottom,
-        nozzle_opr=payload.nozzle_opr,
-        nozzle_nopr=payload.nozzle_nopr,
-        level_rear=payload.level_rear,
-        level_front=payload.level_front,
-        level_left=payload.level_left,
-        level_right=payload.level_right,
-        checked_by=payload.checked_by,
-        verified_by=payload.verified_by,
-        assigned_technician_id=payload.assigned_technician_id,
-        assigned_engineer_id=payload.assigned_engineer_id,
-        status="OPEN",
-        created_by_user_id=current_user.user_id,
-    )
+    model_val = payload.model or machine.Model
+    seq_by_year: dict[int, int] = {}
+    created_records: list[PMCheckSheet] = []
 
     try:
-        db.add(record)
-        db.flush()
-        if payload.items:
-            _upsert_pm_items(db, record, payload.items)
+        for occ_date in scheduled_dates:
+            year_val = occ_date.year
+            if year_val not in seq_by_year:
+                seq_by_year[year_val] = _get_max_pm_seq_for_year(db, year_val)
+            seq_by_year[year_val] += 1
+            pm_code = f"PM-{year_val}-{seq_by_year[year_val]:03d}"
+
+            # Auto-derive month_code per generated sheet (use payload.month_code only for single-record creation)
+            month_code = (
+                payload.month_code
+                if len(scheduled_dates) == 1 and payload.month_code
+                else _MONTH_CODES[occ_date.month - 1]
+            )
+
+            record = PMCheckSheet(
+                pm_code=pm_code,
+                doc_no=payload.doc_no,
+                rev_no=payload.rev_no,
+                rev_date=payload.rev_date,
+                machine_id=machine.MachineId,
+                sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
+                model=model_val,
+                date_of_insp=occ_date,
+                inspected_by=payload.inspected_by,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                frequency=payload.frequency,
+                month_code=month_code,
+                other_abnormalities=payload.other_abnormalities,
+                nozzle_top=payload.nozzle_top,
+                nozzle_bottom=payload.nozzle_bottom,
+                nozzle_opr=payload.nozzle_opr,
+                nozzle_nopr=payload.nozzle_nopr,
+                level_rear=payload.level_rear,
+                level_front=payload.level_front,
+                level_left=payload.level_left,
+                level_right=payload.level_right,
+                checked_by=payload.checked_by,
+                verified_by=payload.verified_by,
+                assigned_technician_id=payload.assigned_technician_id,
+                assigned_engineer_id=payload.assigned_engineer_id,
+                status="OPEN",
+                created_by_user_id=current_user.user_id,
+            )
+            db.add(record)
+            db.flush()
+            if payload.items:
+                _upsert_pm_items(db, record, payload.items)
+            created_records.append(record)
+
         db.commit()
     except HTTPException:
         db.rollback()
@@ -1240,11 +1386,22 @@ def create_pm_checksheet(
             detail=f"Unable to create PM checksheet due to a database constraint ({exc.orig}).",
         )
 
-    loaded = _get_pm_or_404(db, str(record.pm_id))
+    loaded_items = [
+        _serialize_pm(_get_pm_or_404(db, str(rec.pm_id)))
+        for rec in created_records
+    ]
+    msg = (
+        f"PM checksheet '{loaded_items[0].pm_code}' created successfully."
+        if len(loaded_items) == 1
+        else f"Created {len(loaded_items)} PM checksheets successfully."
+    )
     return PMMutationResponse(
         success=True,
-        message=f"PM checksheet '{loaded.pm_code}' created successfully.",
-        pm=_serialize_pm(loaded),
+        message=msg,
+        pm=loaded_items[0],
+        created_count=len(loaded_items),
+        scheduled_dates=scheduled_dates,
+        items=loaded_items,
     )
 
 

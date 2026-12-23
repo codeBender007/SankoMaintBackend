@@ -2,7 +2,7 @@ from datetime import date, datetime
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PMStatusType = Literal[
     "OPEN",
@@ -280,9 +280,17 @@ class PMCreate(BaseModel):
         max_length=200,
         validation_alias=AliasChoices("model", "Model"),
     )
-    date_of_insp: date = Field(
-        ...,
+    date_of_insp: Optional[date] = Field(
+        default=None,
         validation_alias=AliasChoices("date_of_insp", "dateOfInsp", "scheduled_date", "scheduledDate", "inspectionDate", "date"),
+    )
+    start_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("start_date", "startDate", "from_date", "fromDate"),
+    )
+    end_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("end_date", "endDate", "to_date", "toDate"),
     )
     inspected_by: Optional[str] = Field(
         default=None,
@@ -367,18 +375,28 @@ class PMCreate(BaseModel):
     def validate_rev_no(cls, value: Any) -> str:
         return _clean_text(value, max_length=20) or "00"
 
-    @field_validator("rev_date", mode="before")
+    @field_validator("rev_date", "date_of_insp", "start_date", "end_date", mode="before")
     @classmethod
-    def validate_rev_date(cls, value: Any) -> Optional[date]:
+    def validate_dates(cls, value: Any) -> Optional[date]:
         return _parse_optional_date(value)
 
-    @field_validator("date_of_insp", mode="before")
-    @classmethod
-    def validate_date_of_insp(cls, value: Any) -> date:
-        parsed = _parse_optional_date(value)
-        if parsed is None:
-            raise ValueError("date_of_insp is required.")
-        return parsed
+    @model_validator(mode="after")
+    def validate_schedule_dates(self) -> "PMCreate":
+        if self.start_date is not None and self.end_date is not None:
+            if self.end_date < self.start_date:
+                raise ValueError("end_date must be greater than or equal to start_date.")
+        elif self.start_date is None and self.end_date is not None:
+            if self.date_of_insp is None:
+                raise ValueError("start_date (or date_of_insp) is required when end_date is provided.")
+            if self.end_date < self.date_of_insp:
+                raise ValueError("end_date must be greater than or equal to start_date.")
+            self.start_date = self.date_of_insp
+        elif self.start_date is not None and self.end_date is None:
+            if self.date_of_insp is None:
+                self.date_of_insp = self.start_date
+        elif self.date_of_insp is None:
+            raise ValueError("Either date_of_insp or start_date/end_date is required.")
+        return self
 
     @field_validator("frequency", mode="before")
     @classmethod
@@ -746,6 +764,9 @@ class PMMutationResponse(BaseModel):
     success: bool = True
     message: str
     pm: PMOut
+    created_count: int = 1
+    scheduled_dates: list[date] = Field(default_factory=list)
+    items: list[PMOut] = Field(default_factory=list)
 
 
 class PMDeleteResponse(BaseModel):
@@ -830,9 +851,17 @@ class DailyPMCreate(BaseModel):
         default=None,
         validation_alias=AliasChoices("rev_date", "revDate"),
     )
-    month_year: str = Field(
-        ...,
+    month_year: Optional[str] = Field(
+        default=None,
         validation_alias=AliasChoices("month_year", "monthYear", "scheduled_date", "scheduledDate", "date"),
+    )
+    start_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("start_date", "startDate", "from_date", "fromDate"),
+    )
+    end_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("end_date", "endDate", "to_date", "toDate"),
     )
     frequency: DailyPMFrequencyType = Field(
         default="Daily",
@@ -892,15 +921,31 @@ class DailyPMCreate(BaseModel):
     def validate_rev_no(cls, value: Any) -> str:
         return _clean_text(value, max_length=20) or "00"
 
-    @field_validator("rev_date", mode="before")
+    @field_validator("rev_date", "start_date", "end_date", mode="before")
     @classmethod
-    def validate_rev_date(cls, value: Any) -> Optional[date]:
+    def validate_dates(cls, value: Any) -> Optional[date]:
         return _parse_optional_date(value)
 
     @field_validator("month_year", mode="before")
     @classmethod
-    def validate_month_year(cls, value: Any) -> str:
+    def validate_month_year(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
         return _normalize_month_year(value)
+
+    @model_validator(mode="after")
+    def validate_schedule_dates(self) -> "DailyPMCreate":
+        if self.start_date is not None and self.end_date is not None:
+            if self.end_date < self.start_date:
+                raise ValueError("end_date must be greater than or equal to start_date.")
+        elif self.start_date is None and self.end_date is not None:
+            raise ValueError("start_date is required when end_date is provided.")
+        elif self.start_date is not None and self.end_date is None:
+            if self.month_year is None:
+                self.month_year = self.start_date.strftime("%Y-%m")
+        elif self.month_year is None:
+            raise ValueError("Either month_year or start_date/end_date is required.")
+        return self
 
     @field_validator("frequency", mode="before")
     @classmethod
@@ -1061,6 +1106,7 @@ class DailyPMOut(BaseModel):
     sub_category: Optional[str] = None
 
     month_year: str
+    scheduled_date: Optional[date] = None
     frequency: str
     entries_data: Optional[Any] = None
     observations_data: Optional[Any] = None
@@ -1121,6 +1167,9 @@ class DailyPMMutationResponse(BaseModel):
     success: bool = True
     message: str
     daily_pm: DailyPMOut
+    created_count: int = 1
+    scheduled_dates: list[date] = Field(default_factory=list)
+    items: list[DailyPMOut] = Field(default_factory=list)
 
 
 class DailyPMDeleteResponse(BaseModel):
