@@ -619,11 +619,168 @@ def _merge_revisions_into_entries(entries_obj: Any, revisions_val: Any) -> Any:
     return entries_obj
 
 
+def _is_multi_day_daily_pm(record: DailyPMCheckSheet) -> bool:
+    return str(record.frequency or "").strip().lower() in {"daily", "weekly"}
+
+
+def _get_user_initials(full_name: Optional[str]) -> str:
+    parts = [p for p in str(full_name or "").strip().split() if p]
+    return "".join(p[0].upper() for p in parts)
+
+
+def _ensure_entries_dict(entries_obj: Any) -> dict[str, Any]:
+    if isinstance(entries_obj, dict):
+        return dict(entries_obj)
+    if isinstance(entries_obj, list):
+        return {"daily_entries": list(entries_obj)}
+    return {}
+
+
+def _extract_day_statuses(
+    entries_obj: Any,
+    *,
+    sheet_status: Optional[str] = None,
+) -> dict[str, str]:
+    entries = _ensure_entries_dict(entries_obj)
+    raw_map = entries.get("dayStatuses")
+    statuses: dict[str, str] = {}
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            day_key = str(k).strip()
+            val = str(v or "").strip().upper()
+            if day_key.isdigit() and val:
+                statuses[day_key] = val
+
+    # Backfill legacy CLOSED sheets that predate per-day dayStatuses tracking
+    if not statuses and str(sheet_status or "").strip().upper() == "CLOSED":
+        performed = entries.get("performedBy") or entries.get("performed_by_initials") or {}
+        if isinstance(performed, dict):
+            for k, v in performed.items():
+                day_key = str(k).strip()
+                if day_key.isdigit() and str(v or "").strip():
+                    statuses[day_key] = "CLOSED"
+        for map_key in ("marks", "dataValues"):
+            cell_map = entries.get(map_key)
+            if isinstance(cell_map, dict):
+                for cell_key, val in cell_map.items():
+                    if str(val or "").strip() and "-" in str(cell_key):
+                        day_part = str(cell_key).rsplit("-", 1)[-1].strip()
+                        if day_part.isdigit():
+                            statuses[day_part] = "CLOSED"
+    return statuses
+
+
+def _detect_target_days_from_payload(
+    existing_entries: Any,
+    incoming_entries: Any,
+) -> list[str]:
+    inc = _ensure_entries_dict(incoming_entries)
+    ext = _ensure_entries_dict(existing_entries)
+
+    active_day = inc.get("activeDay") or inc.get("active_day")
+    if active_day is not None and str(active_day).strip().isdigit():
+        return [str(int(str(active_day).strip()))]
+
+    changed_days: set[str] = set()
+    for map_key in ("marks", "dataValues"):
+        inc_map = inc.get(map_key)
+        ext_map = ext.get(map_key) if isinstance(ext.get(map_key), dict) else {}
+        if isinstance(inc_map, dict):
+            for cell_key, val in inc_map.items():
+                if "-" in str(cell_key):
+                    day_part = str(cell_key).rsplit("-", 1)[-1].strip()
+                    if day_part.isdigit() and str(val or "") != str(ext_map.get(cell_key, "") or ""):
+                        changed_days.add(str(int(day_part)))
+
+    inc_perf = inc.get("performedBy") or inc.get("performed_by_initials") or {}
+    ext_perf = ext.get("performedBy") or ext.get("performed_by_initials") or {}
+    if isinstance(inc_perf, dict):
+        for k, val in inc_perf.items():
+            day_str = str(k).strip()
+            if day_str.isdigit() and str(val or "") != str((ext_perf if isinstance(ext_perf, dict) else {}).get(k, "") or ""):
+                changed_days.add(str(int(day_str)))
+
+    if changed_days:
+        return sorted(changed_days, key=int)
+
+    # Fallback: pick highest filled day in incoming performedBy
+    if isinstance(inc_perf, dict):
+        filled_days = [str(int(str(k).strip())) for k, v in inc_perf.items() if str(k).strip().isdigit() and str(v or "").strip()]
+        if filled_days:
+            return [max(filled_days, key=int)]
+    return []
+
+
+def _merge_entries_protecting_closed_days(
+    existing_entries: Any,
+    incoming_entries: Any,
+    closed_days: set[str],
+    day_statuses: dict[str, str],
+) -> dict[str, Any]:
+    ext = _ensure_entries_dict(existing_entries)
+    inc = _ensure_entries_dict(incoming_entries)
+    merged = {**ext, **inc}
+
+    if closed_days:
+        for map_key in ("marks", "dataValues"):
+            ext_map = ext.get(map_key) if isinstance(ext.get(map_key), dict) else {}
+            inc_map = inc.get(map_key) if isinstance(inc.get(map_key), dict) else {}
+            next_map: dict[str, Any] = {}
+            for k, v in inc_map.items():
+                day_part = str(k).rsplit("-", 1)[-1].strip() if "-" in str(k) else ""
+                if day_part.isdigit() and str(int(day_part)) in closed_days:
+                    continue
+                next_map[k] = v
+            for k, v in ext_map.items():
+                day_part = str(k).rsplit("-", 1)[-1].strip() if "-" in str(k) else ""
+                if day_part.isdigit() and str(int(day_part)) in closed_days:
+                    next_map[k] = v
+            merged[map_key] = next_map
+
+        for init_key in ("performedBy", "performed_by_initials", "verifiedBy", "verified_by_initials"):
+            ext_init = ext.get(init_key) if isinstance(ext.get(init_key), dict) else {}
+            inc_init = inc.get(init_key) if isinstance(inc.get(init_key), dict) else {}
+            next_init: dict[str, Any] = {}
+            for k, v in inc_init.items():
+                if str(k).strip().isdigit() and str(int(str(k).strip())) in closed_days:
+                    continue
+                next_init[k] = v
+            for k, v in ext_init.items():
+                if str(k).strip().isdigit() and str(int(str(k).strip())) in closed_days:
+                    next_init[k] = v
+            if next_init or init_key in merged:
+                merged[init_key] = next_init
+
+        ext_list = ext.get("daily_entries") if isinstance(ext.get("daily_entries"), list) else []
+        inc_list = inc.get("daily_entries") if isinstance(inc.get("daily_entries"), list) else []
+        kept_ext = [
+            e for e in ext_list
+            if isinstance(e, dict) and str(e.get("day_of_month", "")).strip().isdigit()
+            and str(int(str(e.get("day_of_month")).strip())) in closed_days
+        ]
+        kept_inc = [
+            e for e in inc_list
+            if not (
+                isinstance(e, dict) and str(e.get("day_of_month", "")).strip().isdigit()
+                and str(int(str(e.get("day_of_month")).strip())) in closed_days
+            )
+        ]
+        merged["daily_entries"] = kept_ext + kept_inc
+
+    if ext.get("startDate") and not merged.get("startDate"):
+        merged["startDate"] = ext["startDate"]
+    if day_statuses:
+        merged["dayStatuses"] = dict(day_statuses)
+    return merged
+
+
 def _apply_daily_pm_fill_fields(
     record: DailyPMCheckSheet,
     payload: DailyPMFillSubmitRequest,
     *,
     ignore_none_collections: bool = False,
+    day_statuses: Optional[dict[str, str]] = None,
+    closed_days: Optional[set[str]] = None,
 ) -> None:
     fields_set = payload.model_fields_set
     existing_entries = _deserialize_json_col(record.entries_data)
@@ -633,7 +790,20 @@ def _apply_daily_pm_fill_fields(
     next_entries = existing_entries
 
     if "entries_data" in fields_set and (not ignore_none_collections or payload.entries_data is not None):
-        next_entries = payload.entries_data
+        if closed_days or day_statuses:
+            next_entries = _merge_entries_protecting_closed_days(
+                existing_entries,
+                payload.entries_data,
+                closed_days or set(),
+                day_statuses or {},
+            )
+        else:
+            next_entries = payload.entries_data
+        entries_updated = True
+    elif day_statuses is not None:
+        base_dict = _ensure_entries_dict(existing_entries)
+        base_dict["dayStatuses"] = dict(day_statuses)
+        next_entries = base_dict
         entries_updated = True
 
     if "revisions" in fields_set and payload.revisions is not None:
@@ -675,6 +845,11 @@ def _serialize_daily_pm(
     machine = item.machine
     sub_machine = item.sub_machine
     entries_obj = _deserialize_json_col(item.entries_data)
+    computed_day_statuses = _extract_day_statuses(entries_obj, sheet_status=item.status)
+    if computed_day_statuses:
+        entries_dict = _ensure_entries_dict(entries_obj)
+        entries_dict["dayStatuses"] = computed_day_statuses
+        entries_obj = entries_dict
 
     rejection_reason: Optional[str] = None
     if item.status == "REJECTED":
@@ -1087,7 +1262,13 @@ def fill_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+    allow_closed_reopen = _is_multi_day_daily_pm(record)
+    allowed_statuses = (
+        _DAILY_STAGE1_ALLOWED_STATUSES | {"CLOSED"}
+        if allow_closed_reopen
+        else _DAILY_STAGE1_ALLOWED_STATUSES
+    )
+    if record.status not in allowed_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -1096,10 +1277,34 @@ def fill_daily_pm_checksheet(
             ),
         )
 
-    _apply_daily_pm_fill_fields(record, payload, ignore_none_collections=False)
+    existing_entries = _deserialize_json_col(record.entries_data)
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    closed_days = {d for d, st in day_statuses.items() if st == "CLOSED"}
+    target_days = _detect_target_days_from_payload(existing_entries, payload.entries_data)
+
+    if allow_closed_reopen and target_days:
+        blocked = [d for d in target_days if d in closed_days]
+        if blocked:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {', '.join(blocked)} of Daily PM checksheet '{record.pm_code}' "
+                    "is already approved and closed and cannot be edited."
+                ),
+            )
+        for d in target_days:
+            day_statuses[d] = "IN_PROGRESS"
+
+    _apply_daily_pm_fill_fields(
+        record,
+        payload,
+        ignore_none_collections=False,
+        day_statuses=day_statuses if (allow_closed_reopen or day_statuses) else None,
+        closed_days=closed_days if allow_closed_reopen else None,
+    )
 
     record.submitted_by_user_id = current_user.user_id
-    if record.status in _STAGE1_ALLOWED_STATUSES:
+    if record.status in _STAGE1_ALLOWED_STATUSES or (allow_closed_reopen and record.status == "CLOSED"):
         record.status = "IN_PROGRESS"
     record.updated_at = func.sysdatetime()
     db.commit()
@@ -1134,7 +1339,13 @@ def submit_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+    allow_closed_reopen = _is_multi_day_daily_pm(record)
+    allowed_statuses = (
+        _DAILY_STAGE1_ALLOWED_STATUSES | {"CLOSED"}
+        if allow_closed_reopen
+        else _DAILY_STAGE1_ALLOWED_STATUSES
+    )
+    if record.status not in allowed_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -1143,8 +1354,44 @@ def submit_daily_pm_checksheet(
             ),
         )
 
+    existing_entries = _deserialize_json_col(record.entries_data)
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    closed_days = {d for d, st in day_statuses.items() if st == "CLOSED"}
+    incoming_entries = payload.entries_data if payload is not None else None
+    target_days = _detect_target_days_from_payload(existing_entries, incoming_entries)
+
+    if allow_closed_reopen and target_days:
+        blocked = [d for d in target_days if d in closed_days]
+        if blocked:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {', '.join(blocked)} of Daily PM checksheet '{record.pm_code}' "
+                    "is already approved and closed and cannot be re-submitted."
+                ),
+            )
+        for d in target_days:
+            day_statuses[d] = "PENDING_ENGINEER_REVIEW"
+    elif allow_closed_reopen and record.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Daily PM checksheet '{record.pm_code}' has no open day selected for submission."
+            ),
+        )
+
     if payload is not None:
-        _apply_daily_pm_fill_fields(record, payload, ignore_none_collections=True)
+        _apply_daily_pm_fill_fields(
+            record,
+            payload,
+            ignore_none_collections=True,
+            day_statuses=day_statuses if (allow_closed_reopen or day_statuses) else None,
+            closed_days=closed_days if allow_closed_reopen else None,
+        )
+    elif day_statuses:
+        next_entries = _ensure_entries_dict(existing_entries)
+        next_entries["dayStatuses"] = dict(day_statuses)
+        record.entries_data = _serialize_json_col(next_entries)
 
     if not record.prepared_by:
         record.prepared_by = current_user.full_name
@@ -1192,6 +1439,30 @@ def engineer_review_daily_pm_checksheet(
                 "Stage 2 review requires status 'PENDING_ENGINEER_REVIEW' (Technician must submit Stage 1 first)."
             ),
         )
+
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    pending_days = [d for d, st in day_statuses.items() if st == "PENDING_ENGINEER_REVIEW"]
+    if not pending_days:
+        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
+        if active_day is not None and str(active_day).strip().isdigit():
+            pending_days = [str(int(str(active_day).strip()))]
+    eng_initials = _get_user_initials(current_user.full_name)
+    if pending_days:
+        verified_map = (
+            dict(existing_entries.get("verifiedBy"))
+            if isinstance(existing_entries.get("verifiedBy"), dict)
+            else {}
+        )
+        for d in pending_days:
+            day_statuses[d] = "PENDING_ADMIN_APPROVAL"
+            if eng_initials:
+                verified_map[d] = eng_initials
+        existing_entries["dayStatuses"] = day_statuses
+        if verified_map:
+            existing_entries["verifiedBy"] = verified_map
+            existing_entries["verified_by_initials"] = verified_map
+        record.entries_data = _serialize_json_col(existing_entries)
 
     record.reviewed_by_user_id = current_user.user_id
     record.reviewed_at = datetime.now().replace(microsecond=0)
@@ -1274,6 +1545,35 @@ def reject_daily_pm_checksheet(
         record.admin_remarks = None
         rejected_by_label = "Maintenance Engineer"
 
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    target_reject_status = "PENDING_ADMIN_APPROVAL" if _is_admin(current_user) else "PENDING_ENGINEER_REVIEW"
+    rejected_days = [d for d, st in day_statuses.items() if st == target_reject_status]
+    if not rejected_days:
+        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
+        if active_day is not None and str(active_day).strip().isdigit():
+            day_str = str(int(str(active_day).strip()))
+            if day_statuses.get(day_str) != "CLOSED":
+                rejected_days = [day_str]
+    if not rejected_days:
+        performed = existing_entries.get("performedBy") or existing_entries.get("performed_by_initials") or {}
+        if isinstance(performed, dict):
+            non_closed = [
+                str(int(str(k).strip()))
+                for k, v in performed.items()
+                if str(k).strip().isdigit()
+                and str(v or "").strip()
+                and day_statuses.get(str(int(str(k).strip()))) != "CLOSED"
+            ]
+            if non_closed:
+                rejected_days = [max(non_closed, key=int)]
+    if rejected_days:
+        for d in rejected_days:
+            day_statuses[d] = "REJECTED"
+        existing_entries["dayStatuses"] = day_statuses
+        existing_entries["activeDay"] = int(max(rejected_days, key=int))
+        record.entries_data = _serialize_json_col(existing_entries)
+
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -1334,6 +1634,30 @@ def admin_approve_close_daily_pm_checksheet(
                 "(Technician Stage 1 submission and Maintenance Engineer Stage 2 review must be completed first)."
             ),
         )
+
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    approvable_days = [
+        d for d, st in day_statuses.items()
+        if st in {"PENDING_ADMIN_APPROVAL", "PENDING_ENGINEER_REVIEW", "IN_PROGRESS", "DRAFT"}
+    ]
+    if not approvable_days:
+        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
+        if active_day is not None and str(active_day).strip().isdigit():
+            approvable_days = [str(int(str(active_day).strip()))]
+        else:
+            performed = existing_entries.get("performedBy") or existing_entries.get("performed_by_initials") or {}
+            if isinstance(performed, dict):
+                approvable_days = [
+                    str(int(str(k).strip()))
+                    for k, v in performed.items()
+                    if str(k).strip().isdigit() and str(v or "").strip()
+                ]
+    if approvable_days:
+        for d in approvable_days:
+            day_statuses[d] = "CLOSED"
+        existing_entries["dayStatuses"] = day_statuses
+        record.entries_data = _serialize_json_col(existing_entries)
 
     now_dt = datetime.now().replace(microsecond=0)
     record.approved_by_user_id = current_user.user_id
