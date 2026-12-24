@@ -1203,6 +1203,14 @@ class DailyPMEngineerReviewRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("engineer_remarks", "engineerRemarks", "reviewRemarks", "remarks"),
     )
+    observations_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
+    )
+    verified_by_initials: Optional[dict[str, Any]] = Field(
+        default=None,
+        validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -1210,6 +1218,19 @@ class DailyPMEngineerReviewRequest(BaseModel):
     @classmethod
     def validate_remarks(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
+
+
+class DailyPMRejectRequest(PMRejectRequest):
+    """Maintenance Engineer (Stage 2) or Admin (Stage 3) rejection request for Daily/Weekly/Monthly PM."""
+
+    observations_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
+    )
+    revisions: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
+    )
 
 
 class DailyPMAdminApproveRequest(BaseModel):
@@ -1223,6 +1244,14 @@ class DailyPMAdminApproveRequest(BaseModel):
     admin_remarks: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("admin_remarks", "adminRemarks", "approvalRemarks", "remarks"),
+    )
+    observations_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations_data", "observationsData", "observations"),
+    )
+    revisions: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
     )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")

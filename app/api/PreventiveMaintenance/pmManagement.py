@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.PreventiveMaintenance.daily_pm_checkpoints import (
     STD_MNT_F04_CHECKPOINTS,
@@ -29,6 +30,7 @@ from app.schemas.pm import (
     DailyPMListResponse,
     DailyPMMutationResponse,
     DailyPMOut,
+    DailyPMRejectRequest,
     DailyPMScheduleUpdate,
     DailyPMSingleResponse,
     PMAdminApproveRequest,
@@ -774,6 +776,96 @@ def _merge_entries_protecting_closed_days(
     return merged
 
 
+def _strip_embedded_obs_from_engineer_remarks(
+    raw_remarks: Optional[str],
+) -> tuple[Optional[str], Optional[list[Any]]]:
+    """
+    Strip any frontend-embedded __OBS_ROWS__:[...] payload from engineer_remarks while
+    preserving the human remark text and any __VERIFIED_BY__:{...} suffix.
+    Returns (cleaned_remarks, extracted_obs_rows).
+    """
+    if raw_remarks is None:
+        return None, None
+    working = str(raw_remarks)
+    verified_suffix = ""
+    ver_idx = working.find("__VERIFIED_BY__:")
+    if ver_idx != -1:
+        verified_suffix = working[ver_idx:].strip()
+        working = working[:ver_idx].rstrip()
+
+    extracted_obs: Optional[list[Any]] = None
+    obs_idx = working.find("__OBS_ROWS__:")
+    if obs_idx != -1:
+        obs_json_part = working[obs_idx + len("__OBS_ROWS__:"):].strip()
+        try:
+            parsed = json.loads(obs_json_part)
+            if isinstance(parsed, list):
+                extracted_obs = parsed
+        except (ValueError, TypeError):
+            pass
+        working = working[:obs_idx].rstrip()
+
+    clean_text = working.strip()
+    if clean_text and verified_suffix:
+        return f"{clean_text}\n{verified_suffix}", extracted_obs
+    if verified_suffix:
+        return verified_suffix, extracted_obs
+    return (clean_text or None), extracted_obs
+
+
+def _strip_embedded_obs_from_admin_remarks(
+    raw_remarks: Optional[str],
+) -> tuple[Optional[str], Optional[list[Any]], Optional[list[Any]]]:
+    """
+    Strip embedded 'observations' inside __ADMIN_META__:{...} from admin_remarks while
+    preserving human remark text and any remaining metadata (e.g., 'revisions').
+    Returns (cleaned_remarks, extracted_obs_rows, extracted_rev_rows).
+    """
+    if raw_remarks is None:
+        return None, None, None
+    text_val = str(raw_remarks)
+    meta_idx = text_val.find("__ADMIN_META__:")
+    if meta_idx == -1:
+        cleaned = text_val.strip()
+        return (cleaned or None), None, None
+
+    clean_text = text_val[:meta_idx].strip()
+    meta_json_part = text_val[meta_idx + len("__ADMIN_META__:"):].strip()
+    extracted_obs: Optional[list[Any]] = None
+    extracted_revs: Optional[list[Any]] = None
+    remaining_meta: dict[str, Any] = {}
+    try:
+        parsed = json.loads(meta_json_part)
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("observations"), list):
+                extracted_obs = parsed.get("observations")
+            if isinstance(parsed.get("revisions"), list):
+                extracted_revs = parsed.get("revisions")
+            remaining_meta = {
+                k: v for k, v in parsed.items() if k != "observations"
+            }
+    except (ValueError, TypeError):
+        remaining_meta = {}
+
+    if remaining_meta:
+        meta_str = f"__ADMIN_META__:{json.dumps(remaining_meta, ensure_ascii=False)}"
+        combined = f"{clean_text}\n{meta_str}" if clean_text else meta_str
+        return combined, extracted_obs, extracted_revs
+    return (clean_text or None), extracted_obs, extracted_revs
+
+
+def _clear_stale_embedded_observations(record: DailyPMCheckSheet) -> None:
+    """Remove any stale shadow observations from engineer_remarks / admin_remarks."""
+    if record.engineer_remarks:
+        clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
+        if clean_eng != record.engineer_remarks:
+            record.engineer_remarks = clean_eng
+    if record.admin_remarks:
+        clean_adm, _, _ = _strip_embedded_obs_from_admin_remarks(record.admin_remarks)
+        if clean_adm != record.admin_remarks:
+            record.admin_remarks = clean_adm
+
+
 def _apply_daily_pm_fill_fields(
     record: DailyPMCheckSheet,
     payload: DailyPMFillSubmitRequest,
@@ -819,11 +911,14 @@ def _apply_daily_pm_fill_fields(
 
     if entries_updated:
         record.entries_data = _serialize_json_col(next_entries)
+        flag_modified(record, "entries_data")
 
-    if "observations_data" in fields_set and (
-        not ignore_none_collections or payload.observations_data is not None
-    ):
+    if "observations_data" in fields_set:
+        # Always overwrite observations_data (including [], {}, or None) when explicitly provided
+        # so edited or cleared rows replace prior saved values cleanly.
         record.observations_data = _serialize_json_col(payload.observations_data)
+        flag_modified(record, "observations_data")
+        _clear_stale_embedded_observations(record)
 
     if payload.rev_no is not None:
         record.rev_no = payload.rev_no
@@ -851,12 +946,27 @@ def _serialize_daily_pm(
         entries_dict["dayStatuses"] = computed_day_statuses
         entries_obj = entries_dict
 
+    clean_eng_remarks, legacy_eng_obs = _strip_embedded_obs_from_engineer_remarks(
+        item.engineer_remarks
+    )
+    clean_adm_remarks, legacy_adm_obs, legacy_adm_revs = (
+        _strip_embedded_obs_from_admin_remarks(item.admin_remarks)
+    )
+
+    obs_obj = _deserialize_json_col(item.observations_data)
+    if obs_obj is None:
+        obs_obj = legacy_adm_obs or legacy_eng_obs
+
+    revisions_obj = _extract_revisions(entries_obj)
+    if revisions_obj is None and legacy_adm_revs:
+        revisions_obj = legacy_adm_revs
+
     rejection_reason: Optional[str] = None
     if item.status == "REJECTED":
-        if item.reviewed_by_user_id is None and item.admin_remarks:
-            rejection_reason = item.admin_remarks
+        if item.reviewed_by_user_id is None and clean_adm_remarks:
+            rejection_reason = clean_adm_remarks
         else:
-            rejection_reason = item.engineer_remarks or item.admin_remarks
+            rejection_reason = clean_eng_remarks or clean_adm_remarks
 
     return DailyPMOut(
         daily_pm_id=item.daily_pm_id,
@@ -874,8 +984,8 @@ def _serialize_daily_pm(
         scheduled_date=scheduled_date,
         frequency=item.frequency,
         entries_data=entries_obj,
-        observations_data=_deserialize_json_col(item.observations_data),
-        revisions=_extract_revisions(entries_obj),
+        observations_data=obs_obj,
+        revisions=revisions_obj,
         prepared_by=item.prepared_by,
         approved_by=item.approved_by,
         status=item.status,
@@ -893,14 +1003,14 @@ def _serialize_daily_pm(
         reviewed_by_user_id=item.reviewed_by_user_id,
         reviewed_by_user=_serialize_user_ref(item.reviewed_by_user),
         reviewed_at=item.reviewed_at,
-        engineer_remarks=item.engineer_remarks,
+        engineer_remarks=clean_eng_remarks,
         approved_by_user_id=item.approved_by_user_id,
         approved_by_user=_serialize_user_ref(item.approved_by_user),
         approved_at=item.approved_at,
         closed_by_user_id=item.closed_by_user_id,
         closed_by_user=_serialize_user_ref(item.closed_by_user),
         closed_at=item.closed_at,
-        admin_remarks=item.admin_remarks,
+        admin_remarks=clean_adm_remarks,
         rejection_reason=rejection_reason,
         created_at=item.created_at,
         updated_at=item.updated_at,
@@ -1466,8 +1576,32 @@ def engineer_review_daily_pm_checksheet(
 
     record.reviewed_by_user_id = current_user.user_id
     record.reviewed_at = datetime.now().replace(microsecond=0)
-    if payload is not None and payload.engineer_remarks is not None:
-        record.engineer_remarks = payload.engineer_remarks
+    if payload is not None:
+        clean_eng_remarks, embedded_obs = _strip_embedded_obs_from_engineer_remarks(
+            payload.engineer_remarks
+        )
+        if payload.engineer_remarks is not None:
+            record.engineer_remarks = clean_eng_remarks
+        if "observations_data" in payload.model_fields_set:
+            record.observations_data = _serialize_json_col(payload.observations_data)
+            flag_modified(record, "observations_data")
+            _clear_stale_embedded_observations(record)
+        elif embedded_obs is not None:
+            record.observations_data = _serialize_json_col(embedded_obs)
+            flag_modified(record, "observations_data")
+        if isinstance(payload.verified_by_initials, dict) and payload.verified_by_initials:
+            verified_map = (
+                dict(existing_entries.get("verifiedBy"))
+                if isinstance(existing_entries.get("verifiedBy"), dict)
+                else {}
+            )
+            for k, v in payload.verified_by_initials.items():
+                if str(v or "").strip():
+                    verified_map[str(k).strip()] = str(v).strip()
+            existing_entries["verifiedBy"] = verified_map
+            existing_entries["verified_by_initials"] = verified_map
+            record.entries_data = _serialize_json_col(existing_entries)
+            flag_modified(record, "entries_data")
     record.status = "PENDING_ADMIN_APPROVAL"
     record.updated_at = func.sysdatetime()
     db.commit()
@@ -1500,13 +1634,15 @@ def engineer_review_daily_pm_checksheet(
 )
 def reject_daily_pm_checksheet(
     daily_pm_identifier: str,
-    payload: Optional[PMRejectRequest] = None,
+    payload: Optional[DailyPMRejectRequest] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_pm_rejector),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
     now_dt = datetime.now().replace(microsecond=0)
     reason = payload.rejection_reason if payload is not None else None
+    extracted_obs: Optional[list[Any]] = None
+    extracted_revs: Optional[list[Any]] = None
 
     if _is_admin(current_user):
         if record.status != "PENDING_ADMIN_APPROVAL":
@@ -1517,9 +1653,13 @@ def reject_daily_pm_checksheet(
                     "Admin can only reject Daily PM checksheets in 'PENDING_ADMIN_APPROVAL' status."
                 ),
             )
-        final_reason = reason or "Rejected by Admin."
+        clean_reason, extracted_obs, extracted_revs = _strip_embedded_obs_from_admin_remarks(reason)
+        final_reason = clean_reason or "Rejected by Admin."
         record.status = "REJECTED"
         record.admin_remarks = final_reason
+        if record.engineer_remarks:
+            clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
+            record.engineer_remarks = clean_eng
         record.reviewed_by_user_id = None
         record.reviewed_at = None
         record.approved_by = None
@@ -1537,7 +1677,8 @@ def reject_daily_pm_checksheet(
                     "Maintenance Engineer can only reject Daily PM checksheets in 'PENDING_ENGINEER_REVIEW' status."
                 ),
             )
-        final_reason = reason or "Rejected by Maintenance Engineer."
+        clean_reason, extracted_obs = _strip_embedded_obs_from_engineer_remarks(reason)
+        final_reason = clean_reason or "Rejected by Maintenance Engineer."
         record.status = "REJECTED"
         record.reviewed_by_user_id = current_user.user_id
         record.reviewed_at = now_dt
@@ -1545,7 +1686,22 @@ def reject_daily_pm_checksheet(
         record.admin_remarks = None
         rejected_by_label = "Maintenance Engineer"
 
+    if payload is not None and "observations_data" in payload.model_fields_set:
+        record.observations_data = _serialize_json_col(payload.observations_data)
+        flag_modified(record, "observations_data")
+    elif extracted_obs is not None:
+        record.observations_data = _serialize_json_col(extracted_obs)
+        flag_modified(record, "observations_data")
+
     existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    if payload is not None and "revisions" in payload.model_fields_set and payload.revisions is not None:
+        existing_entries = _merge_revisions_into_entries(existing_entries, payload.revisions)
+        record.entries_data = _serialize_json_col(existing_entries)
+        flag_modified(record, "entries_data")
+    elif extracted_revs is not None:
+        existing_entries = _merge_revisions_into_entries(existing_entries, extracted_revs)
+        record.entries_data = _serialize_json_col(existing_entries)
+        flag_modified(record, "entries_data")
     day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
     target_reject_status = "PENDING_ADMIN_APPROVAL" if _is_admin(current_user) else "PENDING_ENGINEER_REVIEW"
     rejected_days = [d for d, st in day_statuses.items() if st == target_reject_status]
@@ -1669,7 +1825,34 @@ def admin_approve_close_daily_pm_checksheet(
     elif not record.approved_by:
         record.approved_by = current_user.full_name
     if payload is not None and payload.admin_remarks is not None:
-        record.admin_remarks = payload.admin_remarks
+        clean_adm_remarks, embedded_obs, embedded_revs = _strip_embedded_obs_from_admin_remarks(
+            payload.admin_remarks
+        )
+        record.admin_remarks = clean_adm_remarks
+        if "observations_data" in payload.model_fields_set:
+            record.observations_data = _serialize_json_col(payload.observations_data)
+            flag_modified(record, "observations_data")
+            _clear_stale_embedded_observations(record)
+        elif embedded_obs is not None:
+            record.observations_data = _serialize_json_col(embedded_obs)
+            flag_modified(record, "observations_data")
+        if "revisions" in payload.model_fields_set and payload.revisions is not None:
+            existing_entries = _merge_revisions_into_entries(existing_entries, payload.revisions)
+            record.entries_data = _serialize_json_col(existing_entries)
+            flag_modified(record, "entries_data")
+        elif embedded_revs is not None:
+            existing_entries = _merge_revisions_into_entries(existing_entries, embedded_revs)
+            record.entries_data = _serialize_json_col(existing_entries)
+            flag_modified(record, "entries_data")
+    elif payload is not None:
+        if "observations_data" in payload.model_fields_set:
+            record.observations_data = _serialize_json_col(payload.observations_data)
+            flag_modified(record, "observations_data")
+            _clear_stale_embedded_observations(record)
+        if "revisions" in payload.model_fields_set and payload.revisions is not None:
+            existing_entries = _merge_revisions_into_entries(existing_entries, payload.revisions)
+            record.entries_data = _serialize_json_col(existing_entries)
+            flag_modified(record, "entries_data")
     record.status = "CLOSED"
     record.updated_at = func.sysdatetime()
     db.commit()
