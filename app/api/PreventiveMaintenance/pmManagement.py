@@ -56,6 +56,14 @@ _CODE_SEQ_RE = re.compile(r"(\d+)$")
 _MAX_AUTO_SCHEDULE_RECORDS = 500
 
 _STAGE1_ALLOWED_STATUSES = {"OPEN", "DRAFT", "IN_PROGRESS", "REJECTED"}
+_DAILY_STAGE1_ALLOWED_STATUSES = {
+    "OPEN",
+    "DRAFT",
+    "IN_PROGRESS",
+    "REJECTED",
+    "PENDING_ENGINEER_REVIEW",
+    "PENDING_ADMIN_APPROVAL",
+}
 
 _MONTH_CODES = (
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
@@ -1064,7 +1072,7 @@ def fill_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status not in _STAGE1_ALLOWED_STATUSES:
+    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -1076,7 +1084,8 @@ def fill_daily_pm_checksheet(
     _apply_daily_pm_fill_fields(record, payload, ignore_none_collections=False)
 
     record.submitted_by_user_id = current_user.user_id
-    record.status = "IN_PROGRESS"
+    if record.status in _STAGE1_ALLOWED_STATUSES:
+        record.status = "IN_PROGRESS"
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -1110,12 +1119,12 @@ def submit_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status not in _STAGE1_ALLOWED_STATUSES:
+    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}'. "
-                "Only OPEN, DRAFT, IN_PROGRESS, or REJECTED checksheets can be submitted by Technician."
+                f"Daily PM checksheet '{record.pm_code}' is currently '{record.status}' "
+                "and cannot be submitted by Technician."
             ),
         )
 
