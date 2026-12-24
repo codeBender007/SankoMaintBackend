@@ -75,6 +75,27 @@ class PMCheckSheet(Base):
     level_left = Column(Unicode(50), nullable=True)
     level_right = Column(Unicode(50), nullable=True)
 
+    # Voltage / Earthing Readings
+    volt_rs = Column(Unicode(100), nullable=True)
+    volt_st = Column(Unicode(100), nullable=True)
+    volt_rt = Column(Unicode(100), nullable=True)
+    volt_re = Column(Unicode(100), nullable=True)
+    volt_se = Column(Unicode(100), nullable=True)
+    volt_te = Column(Unicode(100), nullable=True)
+    volt_ne = Column(Unicode(100), nullable=True)
+
+    # Core MTC Readings
+    core_mtc_h1 = Column(Unicode(100), nullable=True)
+    core_mtc_h2 = Column(Unicode(100), nullable=True)
+    core_mtc_h3 = Column(Unicode(100), nullable=True)
+    core_mtc_avg = Column(Unicode(100), nullable=True)
+
+    # Cavity MTC Readings
+    cavity_mtc_h1 = Column(Unicode(100), nullable=True)
+    cavity_mtc_h2 = Column(Unicode(100), nullable=True)
+    cavity_mtc_h3 = Column(Unicode(100), nullable=True)
+    cavity_mtc_avg = Column(Unicode(100), nullable=True)
+
     checked_by = Column(Unicode(150), nullable=True)
     verified_by = Column(Unicode(150), nullable=True)
     assigned_technician_id = Column(

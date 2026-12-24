@@ -332,6 +332,27 @@ class PMCreate(BaseModel):
     level_left: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_left", "levelLeft"))
     level_right: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_right", "levelRight"))
 
+    # Voltage / Earthing Readings
+    volt_rs: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rs", "voltRs", "rs", "RS"))
+    volt_st: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_st", "voltSt", "st", "ST"))
+    volt_rt: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rt", "voltRt", "rt", "RT"))
+    volt_re: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_re", "voltRe", "re", "RE"))
+    volt_se: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_se", "voltSe", "se", "SE"))
+    volt_te: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_te", "voltTe", "te", "TE"))
+    volt_ne: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_ne", "voltNe", "ne", "NE", "n_e", "nE"))
+
+    # Core MTC Readings
+    core_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h1", "coreMtcH1", "coreH1"))
+    core_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h2", "coreMtcH2", "coreH2"))
+    core_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h3", "coreMtcH3", "coreH3"))
+    core_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_avg", "coreMtcAvg", "coreAvg"))
+
+    # Cavity MTC Readings
+    cavity_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h1", "cavityMtcH1", "cavityH1"))
+    cavity_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h2", "cavityMtcH2", "cavityH2"))
+    cavity_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h3", "cavityMtcH3", "cavityH3"))
+    cavity_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_avg", "cavityMtcAvg", "cavityAvg"))
+
     checked_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("checked_by", "checkedBy"))
     verified_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("verified_by", "verifiedBy"))
 
@@ -432,6 +453,16 @@ class PMCreate(BaseModel):
     def validate_readings(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=50)
 
+    @field_validator(
+        "volt_rs", "volt_st", "volt_rt", "volt_re", "volt_se", "volt_te", "volt_ne",
+        "core_mtc_h1", "core_mtc_h2", "core_mtc_h3", "core_mtc_avg",
+        "cavity_mtc_h1", "cavity_mtc_h2", "cavity_mtc_h3", "cavity_mtc_avg",
+        mode="before",
+    )
+    @classmethod
+    def validate_measurements(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=100)
+
     @field_validator("other_abnormalities", mode="before")
     @classmethod
     def validate_other_abn(cls, value: Any) -> Optional[str]:
@@ -453,6 +484,28 @@ class PMScheduleUpdate(BaseModel):
     end_time: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("end_time", "endTime"))
     frequency: Optional[PMFrequencyCode] = Field(default=None, validation_alias=AliasChoices("frequency", "Frequency", "pmFrequency"))
     month_code: Optional[PMMonthCode] = Field(default=None, validation_alias=AliasChoices("month_code", "monthCode", "selectedMonth"))
+
+    # Voltage / Earthing Readings
+    volt_rs: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rs", "voltRs", "rs", "RS"))
+    volt_st: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_st", "voltSt", "st", "ST"))
+    volt_rt: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rt", "voltRt", "rt", "RT"))
+    volt_re: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_re", "voltRe", "re", "RE"))
+    volt_se: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_se", "voltSe", "se", "SE"))
+    volt_te: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_te", "voltTe", "te", "TE"))
+    volt_ne: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_ne", "voltNe", "ne", "NE", "n_e", "nE"))
+
+    # Core MTC Readings
+    core_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h1", "coreMtcH1", "coreH1"))
+    core_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h2", "coreMtcH2", "coreH2"))
+    core_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h3", "coreMtcH3", "coreH3"))
+    core_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_avg", "coreMtcAvg", "coreAvg"))
+
+    # Cavity MTC Readings
+    cavity_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h1", "cavityMtcH1", "cavityH1"))
+    cavity_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h2", "cavityMtcH2", "cavityH2"))
+    cavity_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h3", "cavityMtcH3", "cavityH3"))
+    cavity_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_avg", "cavityMtcAvg", "cavityAvg"))
+
     assigned_technician_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"))
     assigned_engineer_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"))
 
@@ -500,6 +553,16 @@ class PMScheduleUpdate(BaseModel):
     def validate_name(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=150)
 
+    @field_validator(
+        "volt_rs", "volt_st", "volt_rt", "volt_re", "volt_se", "volt_te", "volt_ne",
+        "core_mtc_h1", "core_mtc_h2", "core_mtc_h3", "core_mtc_avg",
+        "cavity_mtc_h1", "cavity_mtc_h2", "cavity_mtc_h3", "cavity_mtc_avg",
+        mode="before",
+    )
+    @classmethod
+    def validate_measurements(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=100)
+
 
 class PMFillSubmitRequest(BaseModel):
     """Stage 1 — Technician fills PM items, nozzle centering (CP 22), leveling (CP 31), timing & submits."""
@@ -519,6 +582,27 @@ class PMFillSubmitRequest(BaseModel):
     level_front: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_front", "levelFront"))
     level_left: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_left", "levelLeft"))
     level_right: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("level_right", "levelRight"))
+
+    # Voltage / Earthing Readings
+    volt_rs: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rs", "voltRs", "rs", "RS"))
+    volt_st: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_st", "voltSt", "st", "ST"))
+    volt_rt: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_rt", "voltRt", "rt", "RT"))
+    volt_re: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_re", "voltRe", "re", "RE"))
+    volt_se: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_se", "voltSe", "se", "SE"))
+    volt_te: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_te", "voltTe", "te", "TE"))
+    volt_ne: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("volt_ne", "voltNe", "ne", "NE", "n_e", "nE"))
+
+    # Core MTC Readings
+    core_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h1", "coreMtcH1", "coreH1"))
+    core_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h2", "coreMtcH2", "coreH2"))
+    core_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_h3", "coreMtcH3", "coreH3"))
+    core_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("core_mtc_avg", "coreMtcAvg", "coreAvg"))
+
+    # Cavity MTC Readings
+    cavity_mtc_h1: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h1", "cavityMtcH1", "cavityH1"))
+    cavity_mtc_h2: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h2", "cavityMtcH2", "cavityH2"))
+    cavity_mtc_h3: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_h3", "cavityMtcH3", "cavityH3"))
+    cavity_mtc_avg: Optional[str] = Field(default=None, max_length=100, validation_alias=AliasChoices("cavity_mtc_avg", "cavityMtcAvg", "cavityAvg"))
 
     checked_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("checked_by", "checkedBy"))
     items: Optional[list[PMCheckItemIn]] = Field(
@@ -555,6 +639,16 @@ class PMFillSubmitRequest(BaseModel):
     @classmethod
     def validate_readings(cls, value: Any) -> Optional[str]:
         return _clean_text(value, max_length=50)
+
+    @field_validator(
+        "volt_rs", "volt_st", "volt_rt", "volt_re", "volt_se", "volt_te", "volt_ne",
+        "core_mtc_h1", "core_mtc_h2", "core_mtc_h3", "core_mtc_avg",
+        "cavity_mtc_h1", "cavity_mtc_h2", "cavity_mtc_h3", "cavity_mtc_avg",
+        mode="before",
+    )
+    @classmethod
+    def validate_measurements(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=100)
 
     @field_validator("other_abnormalities", "technician_remarks", mode="before")
     @classmethod
@@ -703,6 +797,27 @@ class PMOut(BaseModel):
     level_front: Optional[str] = None
     level_left: Optional[str] = None
     level_right: Optional[str] = None
+
+    # Voltage / Earthing Readings
+    volt_rs: Optional[str] = None
+    volt_st: Optional[str] = None
+    volt_rt: Optional[str] = None
+    volt_re: Optional[str] = None
+    volt_se: Optional[str] = None
+    volt_te: Optional[str] = None
+    volt_ne: Optional[str] = None
+
+    # Core MTC Readings
+    core_mtc_h1: Optional[str] = None
+    core_mtc_h2: Optional[str] = None
+    core_mtc_h3: Optional[str] = None
+    core_mtc_avg: Optional[str] = None
+
+    # Cavity MTC Readings
+    cavity_mtc_h1: Optional[str] = None
+    cavity_mtc_h2: Optional[str] = None
+    cavity_mtc_h3: Optional[str] = None
+    cavity_mtc_avg: Optional[str] = None
 
     checked_by: Optional[str] = None
     verified_by: Optional[str] = None
