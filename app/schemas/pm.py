@@ -207,6 +207,7 @@ class PMCheckItemIn(BaseModel):
             "matl": "MAT RECEIVER",
             "mat receiver": "MAT RECEIVER",
             "mat'l receiver": "MAT RECEIVER",
+            "matlreceiver": "MAT RECEIVER",
             "mtc": "MTC",
             "robot": "ROBOT",
             "robot arm": "ROBOT",
@@ -366,6 +367,11 @@ class PMCreate(BaseModel):
         ge=1,
         validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"),
     )
+    area: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        validation_alias=AliasChoices("area", "Area"),
+    )
     items: list[PMCheckItemIn] = Field(
         default_factory=list,
         validation_alias=AliasChoices("items", "check_items", "checkItems", "checklistItems"),
@@ -467,6 +473,11 @@ class PMCreate(BaseModel):
     @classmethod
     def validate_other_abn(cls, value: Any) -> Optional[str]:
         return _clean_text(value)
+
+    @field_validator("area", mode="before")
+    @classmethod
+    def validate_area(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
 
 
 class PMScheduleUpdate(BaseModel):
@@ -889,6 +900,27 @@ class PMDeleteResponse(BaseModel):
     message: str
     deleted_pm_id: int
     deleted_pm_code: str
+
+
+class PMCheckPointTemplateOut(BaseModel):
+    s_no: str
+    area: str
+    check_point: str
+    procedure_text: Optional[str] = None
+    checking_method: Optional[str] = None
+    specification: Optional[str] = None
+    frequency: PMFrequencyCode
+
+
+class PMCheckPointTemplateListResponse(BaseModel):
+    success: bool = True
+    doc_no: str = "STD/MNT/F06"
+    rev_no: str = "00"
+    area: Optional[str] = None
+    frequency: Optional[str] = None
+    sub_machine_id: Optional[int] = None
+    total: int
+    checkpoints: list[PMCheckPointTemplateOut] = Field(default_factory=list)
 
 
 # ===========================================================================

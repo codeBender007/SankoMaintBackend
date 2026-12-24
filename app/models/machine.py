@@ -50,7 +50,7 @@ class SubMachineList(Base):
     MachineId = Column(
         Integer,
         ForeignKey("dbo.MachineList.MachineId", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     SubCategory = Column(Unicode(300), nullable=False)

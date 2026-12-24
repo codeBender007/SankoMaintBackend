@@ -17,6 +17,11 @@ from app.api.PreventiveMaintenance.auxiliary_pm_checkpoints import (
 from app.api.PreventiveMaintenance.daily_pm_checkpoints import (
     STD_MNT_F04_CHECKPOINTS,
 )
+from app.api.PreventiveMaintenance.f06_pm_checkpoints import (
+    STD_MNT_F06_CHECKPOINTS,
+    normalize_f06_area,
+    resolve_f06_area_from_sub_machine,
+)
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.machine import MachineList, SubMachineList
@@ -63,6 +68,8 @@ from app.schemas.pm import (
     PMAdminApproveRequest,
     PMCheckItemIn,
     PMCheckItemOut,
+    PMCheckPointTemplateListResponse,
+    PMCheckPointTemplateOut,
     PMCreate,
     PMDeleteResponse,
     PMEngineerReviewRequest,
@@ -515,7 +522,11 @@ def _generate_next_pm_code(db: Session, year: int) -> str:
 
 
 def _validate_machine_and_sub_machine(
-    db: Session, machine_id: int, sub_machine_id: Optional[int]
+    db: Session,
+    machine_id: int,
+    sub_machine_id: Optional[int],
+    *,
+    allow_unlinked_sub_machine: bool = False,
 ) -> tuple[MachineList, Optional[SubMachineList]]:
     machine = db.query(MachineList).filter(MachineList.MachineId == machine_id).first()
     if machine is None:
@@ -535,7 +546,13 @@ def _validate_machine_and_sub_machine(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Sub-machine with ID {sub_machine_id} not found.",
             )
-        if sub_machine.MachineId != machine.MachineId:
+        if sub_machine.MachineId is None:
+            if not allow_unlinked_sub_machine:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Sub-machine {sub_machine_id} is not linked to MachineId {machine_id}.",
+                )
+        elif sub_machine.MachineId != machine.MachineId:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Sub-machine {sub_machine_id} does not belong to MachineId {machine_id}.",
@@ -3021,6 +3038,108 @@ def admin_approve_close_auxiliary_pm_checksheet(
 #          Tables: dbo.PMCheckSheets + dbo.PMCheckItems  |  Prefix: /api/pm
 # ===========================================================================
 
+_F06_FREQ_FILTER_MAP = {
+    "m": "M",
+    "monthly": "M",
+    "q": "Q",
+    "quarterly": "Q",
+    "h": "H",
+    "half-yearly": "H",
+    "half yearly": "H",
+    "half_yearly": "H",
+    "y": "Y",
+    "yearly": "Y",
+}
+
+
+def _seed_f06_pm_items(
+    db: Session,
+    checksheet: PMCheckSheet,
+    frequency: str,
+    target_area: Optional[str] = None,
+) -> None:
+    """Seed matching STD/MNT/F06 rows into dbo.PMCheckItems filtered by frequency and optional area."""
+    for tpl in STD_MNT_F06_CHECKPOINTS:
+        if tpl["frequency"] != frequency:
+            continue
+        if target_area is not None and tpl["area"] != target_area:
+            continue
+        db.add(
+            PMCheckItem(
+                pm_id=checksheet.pm_id,
+                s_no=tpl["s_no"],
+                area=tpl["area"],
+                check_point=tpl["check_point"],
+                procedure_text=tpl["procedure_text"],
+                checking_method=tpl["checking_method"],
+                specification=tpl["specification"],
+                frequency=tpl["frequency"],
+            )
+        )
+
+
+@router.get(
+    "/checkpoints",
+    response_model=PMCheckPointTemplateListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_pm_checkpoints(
+    frequency: Optional[str] = Query(default=None, description="Optional: Q|Quarterly, H|Half-Yearly, Y|Yearly"),
+    sub_machine_id: Optional[int] = Query(default=None, ge=1, description="Optional SubMachineId to filter by auxiliary area"),
+    area: Optional[str] = Query(default=None, description="Optional area: IMM | MAT RECEIVER | MTC | ROBOT | HRTC"),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> PMCheckPointTemplateListResponse:
+    """Read-only official STD/MNT/F06 checkpoints with optional frequency, sub_machine_id, and area filters."""
+    resolved_area: Optional[str] = None
+    if sub_machine_id is not None:
+        sub_machine = (
+            db.query(SubMachineList)
+            .filter(SubMachineList.SubMachineId == sub_machine_id)
+            .first()
+        )
+        if sub_machine is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Sub-machine with ID {sub_machine_id} not found.",
+            )
+        resolved_area = resolve_f06_area_from_sub_machine(sub_machine)
+    elif area and area.strip() and area.strip().lower() != "all":
+        resolved_area = normalize_f06_area(area)
+        if resolved_area is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported PM area '{area}'. Expected IMM, MAT RECEIVER, MTC, ROBOT, or HRTC.",
+            )
+
+    norm_freq: Optional[str] = None
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        norm_freq = _F06_FREQ_FILTER_MAP.get(frequency.strip().lower())
+        if norm_freq is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported frequency '{frequency}'. Expected Q (Quarterly), H (Half-Yearly), or Y (Yearly).",
+            )
+
+    rows = [
+        r
+        for r in STD_MNT_F06_CHECKPOINTS
+        if (resolved_area is None or r["area"] == resolved_area)
+        and (norm_freq is None or r["frequency"] == norm_freq)
+    ]
+
+    return PMCheckPointTemplateListResponse(
+        success=True,
+        doc_no="STD/MNT/F06",
+        rev_no="00",
+        area=resolved_area,
+        frequency=norm_freq,
+        sub_machine_id=sub_machine_id,
+        total=len(rows),
+        checkpoints=[PMCheckPointTemplateOut(**r) for r in rows],
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. Create / Schedule PM CheckSheet (Admin & Maintenance Engineer ONLY)
 # ---------------------------------------------------------------------------
@@ -3043,10 +3162,24 @@ def create_pm_checksheet(
     current_user: User = Depends(_require_pm_creator),
 ) -> PMMutationResponse:
     machine, sub_machine = _validate_machine_and_sub_machine(
-        db, payload.machine_id, payload.sub_machine_id
+        db,
+        payload.machine_id,
+        payload.sub_machine_id,
+        allow_unlinked_sub_machine=True,
     )
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    target_area: Optional[str] = None
+    if sub_machine is not None:
+        target_area = resolve_f06_area_from_sub_machine(sub_machine)
+    elif payload.area:
+        target_area = normalize_f06_area(payload.area)
+        if target_area is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported PM area '{payload.area}'. Expected IMM, MAT RECEIVER, MTC, ROBOT, or HRTC.",
+            )
 
     if payload.start_date is not None and payload.end_date is not None:
         scheduled_dates = _generate_scheduled_dates(
@@ -3121,7 +3254,9 @@ def create_pm_checksheet(
             )
             db.add(record)
             db.flush()
+            _seed_f06_pm_items(db, record, payload.frequency, target_area=target_area)
             if payload.items:
+                db.flush()
                 _upsert_pm_items(db, record, payload.items)
             created_records.append(record)
 
@@ -3293,7 +3428,10 @@ def update_pm_schedule(
             payload.sub_machine_id if "sub_machine_id" in fields_set else record.sub_machine_id
         )
         machine, sub_machine = _validate_machine_and_sub_machine(
-            db, target_machine_id, target_sub_id
+            db,
+            target_machine_id,
+            target_sub_id,
+            allow_unlinked_sub_machine=True,
         )
         record.machine_id = machine.MachineId
         record.sub_machine_id = sub_machine.SubMachineId if sub_machine else None
