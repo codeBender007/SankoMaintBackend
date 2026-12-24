@@ -11,15 +11,42 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.api.PreventiveMaintenance.auxiliary_pm_checkpoints import (
+    AUXILIARY_PM_TEMPLATES,
+)
 from app.api.PreventiveMaintenance.daily_pm_checkpoints import (
     STD_MNT_F04_CHECKPOINTS,
 )
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.machine import MachineList, SubMachineList
-from app.models.pm import DailyPMCheckSheet, PMCheckItem, PMCheckSheet
+from app.models.pm import (
+    AuxiliaryPMCheckPoint,
+    AuxiliaryPMCheckSheet,
+    AuxiliaryPMObservation,
+    DailyPMCheckSheet,
+    PMCheckItem,
+    PMCheckSheet,
+)
 from app.models.user import RolePermission, User
 from app.schemas.pm import (
+    AuxiliaryPMAdminApproveRequest,
+    AuxiliaryPMCheckPointIn,
+    AuxiliaryPMCheckPointOut,
+    AuxiliaryPMCheckPointTemplateListResponse,
+    AuxiliaryPMCheckPointTemplateOut,
+    AuxiliaryPMCreate,
+    AuxiliaryPMDeleteResponse,
+    AuxiliaryPMEngineerReviewRequest,
+    AuxiliaryPMFillSubmitRequest,
+    AuxiliaryPMListResponse,
+    AuxiliaryPMMutationResponse,
+    AuxiliaryPMObservationIn,
+    AuxiliaryPMObservationOut,
+    AuxiliaryPMOut,
+    AuxiliaryPMRejectRequest,
+    AuxiliaryPMScheduleUpdate,
+    AuxiliaryPMSingleResponse,
     DailyPMAdminApproveRequest,
     DailyPMCheckPointListResponse,
     DailyPMCheckPointOut,
@@ -1862,6 +1889,1130 @@ def admin_approve_close_daily_pm_checksheet(
         success=True,
         message=f"Daily PM checksheet '{loaded.pm_code}' approved and closed by Admin.",
         daily_pm=_serialize_daily_pm(loaded),
+    )
+
+
+# ===========================================================================
+# PART A2 — Auxiliary PM Check Sheets (MTC / HOPPER_DRYER / VACUUM_LOADER)
+#           Tables: dbo.AuxiliaryPMCheckSheets, dbo.AuxiliaryPMCheckPoints,
+#                   dbo.AuxiliaryPMObservations
+#           Prefix: /api/pm/auxiliary
+#           (Declared BEFORE /{pm_identifier} so static '/auxiliary' routes match first)
+# ===========================================================================
+
+_AUX_TYPE_QUERY_MAP = {
+    "mtc": "MTC",
+    "mould temperature controller": "MTC",
+    "mold temperature controller": "MTC",
+    "hopper_dryer": "HOPPER_DRYER",
+    "hopper dryer": "HOPPER_DRYER",
+    "hopper-dryer": "HOPPER_DRYER",
+    "hopperdryer": "HOPPER_DRYER",
+    "hot air dryer": "HOPPER_DRYER",
+    "hopper air dryer": "HOPPER_DRYER",
+    "vacuum_loader": "VACUUM_LOADER",
+    "vacuum loader": "VACUUM_LOADER",
+    "vacuum-loader": "VACUUM_LOADER",
+    "vacuumloader": "VACUUM_LOADER",
+    "twin_loader": "VACUUM_LOADER",
+    "twin loader": "VACUUM_LOADER",
+    "twin-loader": "VACUUM_LOADER",
+    "twinloader": "VACUUM_LOADER",
+}
+
+_AUX_FREQ_FILTER_MAP = {
+    "d": "Daily",
+    "daily": "Daily",
+    "w": "Weekly",
+    "weekly": "Weekly",
+    "m": "Monthly",
+    "monthly": "Monthly",
+}
+
+
+def _resolve_auxiliary_type_or_400(raw_type: str) -> str:
+    cleaned = str(raw_type or "").strip()
+    mapped = _AUX_TYPE_QUERY_MAP.get(cleaned.lower()) or (
+        cleaned.upper() if cleaned.upper() in AUXILIARY_PM_TEMPLATES else None
+    )
+    if mapped not in AUXILIARY_PM_TEMPLATES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="auxiliary_type must be one of: MTC, HOPPER_DRYER, VACUUM_LOADER.",
+        )
+    return mapped
+
+
+def _base_auxiliary_pm_query(db: Session):
+    return db.query(AuxiliaryPMCheckSheet).options(
+        joinedload(AuxiliaryPMCheckSheet.machine),
+        joinedload(AuxiliaryPMCheckSheet.sub_machine),
+        joinedload(AuxiliaryPMCheckSheet.created_by_user),
+        joinedload(AuxiliaryPMCheckSheet.assigned_technician_user),
+        joinedload(AuxiliaryPMCheckSheet.assigned_engineer_user),
+        joinedload(AuxiliaryPMCheckSheet.submitted_by_user),
+        joinedload(AuxiliaryPMCheckSheet.reviewed_by_user),
+        joinedload(AuxiliaryPMCheckSheet.approved_by_user),
+        joinedload(AuxiliaryPMCheckSheet.closed_by_user),
+        selectinload(AuxiliaryPMCheckSheet.checkpoints),
+        selectinload(AuxiliaryPMCheckSheet.observations),
+    )
+
+
+def _get_auxiliary_pm_or_404(db: Session, identifier: str) -> AuxiliaryPMCheckSheet:
+    cleaned = str(identifier or "").strip()
+    query = _base_auxiliary_pm_query(db)
+    record: Optional[AuxiliaryPMCheckSheet] = None
+    if cleaned.isdigit():
+        record = query.filter(AuxiliaryPMCheckSheet.aux_pm_id == int(cleaned)).first()
+    if record is None:
+        record = query.filter(
+            func.lower(AuxiliaryPMCheckSheet.aux_pm_code) == cleaned.lower()
+        ).first()
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Auxiliary PM checksheet '{identifier}' not found.",
+        )
+    return record
+
+
+def _get_max_aux_pm_seq_for_year(db: Session, year: int) -> int:
+    prefix = f"APM-{year}-"
+    existing_codes = (
+        db.query(AuxiliaryPMCheckSheet.aux_pm_code)
+        .filter(AuxiliaryPMCheckSheet.aux_pm_code.like(f"{prefix}%"))
+        .all()
+    )
+    max_seq = 0
+    for (code,) in existing_codes:
+        if not code:
+            continue
+        match = _CODE_SEQ_RE.search(code)
+        if match:
+            seq = int(match.group(1))
+            if seq > max_seq:
+                max_seq = seq
+    return max_seq
+
+
+def _normalize_aux_observations_input(raw_obs: Any) -> list[AuxiliaryPMObservationIn]:
+    """
+    Accept either:
+    - a list of row dicts ([{"row_no": 1, "obs_date": "2026-12-24", "cp_no": "1", "observation_and_actions": "..."}])
+    - a flat key map ({"1-date": "2026-12-24", "1-cpNo": "1", "1-obs": "..."}) or numbered dict ({"1": {...}})
+    Returns validated non-empty AuxiliaryPMObservationIn rows sorted by row_no.
+    """
+    if raw_obs is None:
+        return []
+    if isinstance(raw_obs, str):
+        parsed = _deserialize_json_col(raw_obs)
+        if parsed is None:
+            return []
+        raw_obs = parsed
+
+    by_row: dict[int, dict[str, Any]] = {}
+    if isinstance(raw_obs, list):
+        for idx, item in enumerate(raw_obs):
+            if isinstance(item, AuxiliaryPMObservationIn):
+                row_no = item.row_no
+                by_row[row_no] = {
+                    "row_no": row_no,
+                    "obs_date": item.obs_date,
+                    "cp_no": item.cp_no,
+                    "observation_and_actions": item.observation_and_actions,
+                }
+            elif isinstance(item, dict):
+                raw_rno = item.get("row_no") or item.get("rowNo") or item.get("row") or item.get("s_no") or (idx + 1)
+                try:
+                    row_no = int(raw_rno)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= row_no <= 20:
+                    by_row[row_no] = {**item, "row_no": row_no}
+    elif isinstance(raw_obs, dict):
+        flat_re = re.compile(r"^(\d+)-(date|cpNo|obs)$")
+        for key, val in raw_obs.items():
+            m = flat_re.match(str(key))
+            if m:
+                row_no = int(m.group(1))
+                field_part = m.group(2)
+                if 1 <= row_no <= 20:
+                    entry = by_row.setdefault(row_no, {"row_no": row_no})
+                    if field_part == "date":
+                        entry["obs_date"] = val
+                    elif field_part == "cpNo":
+                        entry["cp_no"] = val
+                    elif field_part == "obs":
+                        entry["observation_and_actions"] = val
+            elif str(key).isdigit() and isinstance(val, dict):
+                row_no = int(str(key))
+                if 1 <= row_no <= 20:
+                    by_row[row_no] = {**val, "row_no": row_no}
+
+    validated: list[AuxiliaryPMObservationIn] = []
+    for row_no in sorted(by_row.keys()):
+        model = AuxiliaryPMObservationIn.model_validate(by_row[row_no])
+        if model.obs_date is None and not model.cp_no and not model.observation_and_actions:
+            continue
+        validated.append(model)
+    return validated
+
+
+def _replace_auxiliary_pm_observations(
+    db: Session,
+    record: AuxiliaryPMCheckSheet,
+    raw_obs: Any,
+) -> None:
+    """Replace all child AuxiliaryPMObservations rows cleanly (clearing blank/deleted rows)."""
+    parsed_rows = _normalize_aux_observations_input(raw_obs)
+    db.query(AuxiliaryPMObservation).filter(
+        AuxiliaryPMObservation.aux_pm_id == record.aux_pm_id
+    ).delete(synchronize_session=False)
+    db.flush()
+
+    for obs in parsed_rows:
+        db.add(
+            AuxiliaryPMObservation(
+                aux_pm_id=record.aux_pm_id,
+                row_no=obs.row_no,
+                obs_date=obs.obs_date,
+                cp_no=obs.cp_no,
+                observation_and_actions=obs.observation_and_actions,
+            )
+        )
+
+
+def _seed_auxiliary_pm_checkpoints(
+    db: Session,
+    record: AuxiliaryPMCheckSheet,
+    template_checkpoints: tuple[dict, ...],
+    overrides: Optional[list[AuxiliaryPMCheckPointIn]] = None,
+) -> None:
+    override_by_sno = {cp.s_no: cp for cp in (overrides or [])}
+    seeded_snos: set[int] = set()
+    for tpl in template_checkpoints:
+        s_no = int(tpl["s_no"])
+        ov = override_by_sno.get(s_no)
+        db.add(
+            AuxiliaryPMCheckPoint(
+                aux_pm_id=record.aux_pm_id,
+                s_no=s_no,
+                check_point=(ov.check_point if ov and ov.check_point else tpl["check_point"]),
+                frequency=(ov.frequency if ov and ov.frequency else tpl["frequency"]),
+                where_to_check=(ov.where_to_check if ov and ov.where_to_check is not None else tpl.get("where_to_check")),
+                how_to_check=(ov.how_to_check if ov and ov.how_to_check is not None else tpl.get("how_to_check")),
+                reaction_plan=(ov.reaction_plan if ov and ov.reaction_plan is not None else tpl.get("reaction_plan")),
+                days_data=_serialize_json_col(ov.days_data) if ov and ov.days_data is not None else None,
+            )
+        )
+        seeded_snos.add(s_no)
+
+    for ov in overrides or []:
+        if ov.s_no not in seeded_snos and ov.check_point:
+            db.add(
+                AuxiliaryPMCheckPoint(
+                    aux_pm_id=record.aux_pm_id,
+                    s_no=ov.s_no,
+                    check_point=ov.check_point,
+                    frequency=ov.frequency or record.frequency,
+                    where_to_check=ov.where_to_check,
+                    how_to_check=ov.how_to_check,
+                    reaction_plan=ov.reaction_plan,
+                    days_data=_serialize_json_col(ov.days_data) if ov.days_data is not None else None,
+                )
+            )
+
+
+def _update_auxiliary_pm_checkpoints(
+    db: Session,
+    record: AuxiliaryPMCheckSheet,
+    checkpoints_in: Optional[list[AuxiliaryPMCheckPointIn]] = None,
+    marks_in: Optional[dict[str, Any]] = None,
+) -> None:
+    existing_rows = (
+        db.query(AuxiliaryPMCheckPoint)
+        .filter(AuxiliaryPMCheckPoint.aux_pm_id == record.aux_pm_id)
+        .all()
+    )
+    existing_by_sno = {row.s_no: row for row in existing_rows}
+
+    if checkpoints_in is not None:
+        for cp in checkpoints_in:
+            row = existing_by_sno.get(cp.s_no)
+            if row is not None:
+                if cp.check_point is not None:
+                    row.check_point = cp.check_point
+                if cp.frequency is not None:
+                    row.frequency = cp.frequency
+                if cp.where_to_check is not None:
+                    row.where_to_check = cp.where_to_check
+                if cp.how_to_check is not None:
+                    row.how_to_check = cp.how_to_check
+                if cp.reaction_plan is not None:
+                    row.reaction_plan = cp.reaction_plan
+                if "days_data" in cp.model_fields_set:
+                    row.days_data = _serialize_json_col(cp.days_data)
+                    flag_modified(row, "days_data")
+                row.updated_at = func.sysdatetime()
+            elif cp.check_point:
+                new_row = AuxiliaryPMCheckPoint(
+                    aux_pm_id=record.aux_pm_id,
+                    s_no=cp.s_no,
+                    check_point=cp.check_point,
+                    frequency=cp.frequency or record.frequency,
+                    where_to_check=cp.where_to_check,
+                    how_to_check=cp.how_to_check,
+                    reaction_plan=cp.reaction_plan,
+                    days_data=_serialize_json_col(cp.days_data) if cp.days_data is not None else None,
+                )
+                db.add(new_row)
+                existing_by_sno[cp.s_no] = new_row
+
+    if isinstance(marks_in, dict):
+        marks_map = marks_in.get("marks") if isinstance(marks_in.get("marks"), dict) else marks_in
+        per_sno_updates: dict[int, dict[str, Any]] = {}
+        for cell_key, val in marks_map.items():
+            if "-" not in str(cell_key):
+                continue
+            sno_part, day_part = str(cell_key).split("-", 1)
+            if sno_part.strip().isdigit() and day_part.strip().isdigit():
+                per_sno_updates.setdefault(int(sno_part.strip()), {})[str(int(day_part.strip()))] = val
+        for s_no, day_updates in per_sno_updates.items():
+            row = existing_by_sno.get(s_no)
+            if row is None:
+                continue
+            current_days = _deserialize_json_col(row.days_data)
+            merged_days = dict(current_days) if isinstance(current_days, dict) else {}
+            merged_days.update(day_updates)
+            row.days_data = _serialize_json_col(merged_days)
+            flag_modified(row, "days_data")
+            row.updated_at = func.sysdatetime()
+
+
+def _clear_stale_embedded_aux_observations(record: AuxiliaryPMCheckSheet) -> None:
+    if record.engineer_remarks:
+        clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
+        if clean_eng != record.engineer_remarks:
+            record.engineer_remarks = clean_eng
+    if record.admin_remarks:
+        clean_adm, _, _ = _strip_embedded_obs_from_admin_remarks(record.admin_remarks)
+        if clean_adm != record.admin_remarks:
+            record.admin_remarks = clean_adm
+
+
+def _serialize_auxiliary_pm(
+    item: AuxiliaryPMCheckSheet,
+    *,
+    scheduled_date: Optional[date] = None,
+) -> AuxiliaryPMOut:
+    machine = item.machine
+    sub_machine = item.sub_machine
+
+    clean_eng_remarks, _ = _strip_embedded_obs_from_engineer_remarks(item.engineer_remarks)
+    clean_adm_remarks, _, _ = _strip_embedded_obs_from_admin_remarks(item.admin_remarks)
+
+    rejection_reason: Optional[str] = None
+    if item.status == "REJECTED":
+        if item.reviewed_by_user_id is None and clean_adm_remarks:
+            rejection_reason = clean_adm_remarks
+        else:
+            rejection_reason = clean_eng_remarks or clean_adm_remarks
+
+    checkpoints_out = [
+        AuxiliaryPMCheckPointOut(
+            checkpoint_id=cp.checkpoint_id,
+            aux_pm_id=cp.aux_pm_id,
+            s_no=cp.s_no,
+            check_point=cp.check_point,
+            frequency=cp.frequency,
+            where_to_check=cp.where_to_check,
+            how_to_check=cp.how_to_check,
+            reaction_plan=cp.reaction_plan,
+            days_data=_deserialize_json_col(cp.days_data),
+            created_at=cp.created_at,
+            updated_at=cp.updated_at,
+        )
+        for cp in sorted(item.checkpoints or [], key=lambda x: x.s_no)
+    ]
+
+    observations_out = [
+        AuxiliaryPMObservationOut(
+            obs_id=obs.obs_id,
+            aux_pm_id=obs.aux_pm_id,
+            row_no=obs.row_no,
+            obs_date=obs.obs_date,
+            cp_no=obs.cp_no,
+            observation_and_actions=obs.observation_and_actions,
+            created_at=obs.created_at,
+            updated_at=obs.updated_at,
+        )
+        for obs in sorted(item.observations or [], key=lambda x: x.row_no)
+    ]
+
+    return AuxiliaryPMOut(
+        aux_pm_id=item.aux_pm_id,
+        aux_pm_code=item.aux_pm_code,
+        auxiliary_type=item.auxiliary_type,
+        equipment_name=item.equipment_name,
+        doc_no=item.doc_no,
+        rev_no=item.rev_no,
+        rev_date=item.rev_date,
+        machine_id=item.machine_id,
+        machine_name=machine.MachineName if machine else "",
+        main_machine=machine.MainMachine if machine else "",
+        sub_machine_id=item.sub_machine_id,
+        sub_machine_name=sub_machine.MachineName if sub_machine else None,
+        sub_category=sub_machine.SubCategory if sub_machine else None,
+        month_year=item.month_year,
+        scheduled_date=scheduled_date,
+        frequency=item.frequency,
+        prepared_by=item.prepared_by,
+        approved_by=item.approved_by,
+        performed_by_initials=_deserialize_json_col(item.performed_by_initials),
+        verified_by_initials=_deserialize_json_col(item.verified_by_initials),
+        revisions_data=_deserialize_json_col(item.revisions_data),
+        status=item.status,
+        status_display=_STATUS_DISPLAY_MAP.get(item.status, item.status),
+        created_by_user_id=item.created_by_user_id,
+        created_by_user=_serialize_user_ref(item.created_by_user),
+        assigned_technician_id=item.assigned_technician_id,
+        assigned_technician_user=_serialize_user_ref(item.assigned_technician_user),
+        assigned_engineer_id=item.assigned_engineer_id,
+        assigned_engineer_user=_serialize_user_ref(item.assigned_engineer_user),
+        submitted_by_user_id=item.submitted_by_user_id,
+        submitted_by_user=_serialize_user_ref(item.submitted_by_user),
+        submitted_at=item.submitted_at,
+        technician_remarks=item.technician_remarks,
+        reviewed_by_user_id=item.reviewed_by_user_id,
+        reviewed_by_user=_serialize_user_ref(item.reviewed_by_user),
+        reviewed_at=item.reviewed_at,
+        engineer_remarks=clean_eng_remarks,
+        approved_by_user_id=item.approved_by_user_id,
+        approved_by_user=_serialize_user_ref(item.approved_by_user),
+        approved_at=item.approved_at,
+        closed_by_user_id=item.closed_by_user_id,
+        closed_by_user=_serialize_user_ref(item.closed_by_user),
+        closed_at=item.closed_at,
+        admin_remarks=clean_adm_remarks,
+        rejection_reason=rejection_reason,
+        checkpoints=checkpoints_out,
+        observations=observations_out,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
+
+
+def _apply_auxiliary_pm_fill_fields(
+    db: Session,
+    record: AuxiliaryPMCheckSheet,
+    payload: AuxiliaryPMFillSubmitRequest,
+) -> None:
+    fields_set = payload.model_fields_set
+
+    if "checkpoints" in fields_set or "marks" in fields_set:
+        _update_auxiliary_pm_checkpoints(
+            db,
+            record,
+            checkpoints_in=payload.checkpoints if "checkpoints" in fields_set else None,
+            marks_in=payload.marks if "marks" in fields_set else None,
+        )
+
+    if "observations" in fields_set:
+        _replace_auxiliary_pm_observations(db, record, payload.observations)
+        _clear_stale_embedded_aux_observations(record)
+
+    if "performed_by_initials" in fields_set:
+        record.performed_by_initials = _serialize_json_col(payload.performed_by_initials)
+        flag_modified(record, "performed_by_initials")
+    if "verified_by_initials" in fields_set:
+        record.verified_by_initials = _serialize_json_col(payload.verified_by_initials)
+        flag_modified(record, "verified_by_initials")
+    if "revisions_data" in fields_set:
+        record.revisions_data = _serialize_json_col(payload.revisions_data)
+        flag_modified(record, "revisions_data")
+
+    if payload.rev_no is not None:
+        record.rev_no = payload.rev_no
+    if "rev_date" in fields_set and payload.rev_date is not None:
+        record.rev_date = payload.rev_date
+    if payload.prepared_by is not None:
+        record.prepared_by = payload.prepared_by
+    if payload.approved_by is not None:
+        record.approved_by = payload.approved_by
+    if payload.technician_remarks is not None:
+        record.technician_remarks = payload.technician_remarks
+
+
+@router.get(
+    "/auxiliary/checkpoints",
+    response_model=AuxiliaryPMCheckPointTemplateListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_auxiliary_pm_checkpoints(
+    auxiliary_type: str = Query(..., description="MTC | HOPPER_DRYER | VACUUM_LOADER"),
+    frequency: Optional[str] = Query(default=None, description="Optional: Daily | Weekly | Monthly"),
+    _: User = Depends(_require_pm_view),
+) -> AuxiliaryPMCheckPointTemplateListResponse:
+    """Read-only official Sanko Gosei checkpoint template for MTC, HOPPER_DRYER, or VACUUM_LOADER."""
+    norm_type = _resolve_auxiliary_type_or_400(auxiliary_type)
+    tpl = AUXILIARY_PM_TEMPLATES[norm_type]
+    rows = tpl["checkpoints"]
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        norm_freq = _AUX_FREQ_FILTER_MAP.get(frequency.strip().lower(), frequency.strip())
+        rows = tuple(r for r in rows if r["frequency"].lower() == norm_freq.lower())
+
+    return AuxiliaryPMCheckPointTemplateListResponse(
+        success=True,
+        auxiliary_type=tpl["auxiliary_type"],
+        equipment_name=tpl["equipment_name"],
+        doc_no=tpl["doc_no"],
+        rev_no=tpl["rev_no"],
+        rev_date=tpl["rev_date"],
+        total=len(rows),
+        checkpoints=[AuxiliaryPMCheckPointTemplateOut(**r) for r in rows],
+    )
+
+
+@router.post(
+    "/auxiliary",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_auxiliary_pm_checksheet(
+    payload: AuxiliaryPMCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_creator),
+) -> AuxiliaryPMMutationResponse:
+    machine, sub_machine = _validate_machine_and_sub_machine(
+        db, payload.machine_id, payload.sub_machine_id
+    )
+    _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+    _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    tpl = AUXILIARY_PM_TEMPLATES[payload.auxiliary_type]
+    equipment_name = payload.equipment_name or tpl["equipment_name"]
+    doc_no = payload.doc_no or tpl["doc_no"]
+    rev_no = payload.rev_no or tpl["rev_no"]
+    rev_date = payload.rev_date if payload.rev_date is not None else tpl["rev_date"]
+
+    if payload.start_date is not None and payload.end_date is not None:
+        scheduled_dates = _generate_scheduled_dates(
+            payload.start_date, payload.end_date, payload.frequency
+        )
+        occurrences: list[tuple[str, Optional[date]]] = [
+            (occ.strftime("%Y-%m"), occ) for occ in scheduled_dates
+        ]
+    else:
+        single_month_year = payload.month_year or payload.start_date.strftime("%Y-%m")
+        occurrences = [(single_month_year, payload.start_date)]
+
+    seq_by_year: dict[int, int] = {}
+    created_records: list[tuple[AuxiliaryPMCheckSheet, Optional[date]]] = []
+    ser_perf = _serialize_json_col(payload.performed_by_initials)
+    ser_ver = _serialize_json_col(payload.verified_by_initials)
+    ser_rev = _serialize_json_col(payload.revisions_data)
+
+    try:
+        for month_year_val, occ_date in occurrences:
+            year_val = int(month_year_val.split("-", 1)[0])
+            if year_val not in seq_by_year:
+                seq_by_year[year_val] = _get_max_aux_pm_seq_for_year(db, year_val)
+            seq_by_year[year_val] += 1
+            aux_pm_code = f"APM-{year_val}-{seq_by_year[year_val]:03d}"
+
+            record = AuxiliaryPMCheckSheet(
+                aux_pm_code=aux_pm_code,
+                auxiliary_type=payload.auxiliary_type,
+                equipment_name=equipment_name,
+                doc_no=doc_no,
+                rev_no=rev_no,
+                rev_date=rev_date,
+                machine_id=machine.MachineId,
+                sub_machine_id=sub_machine.SubMachineId if sub_machine else None,
+                month_year=month_year_val,
+                frequency=payload.frequency,
+                prepared_by=payload.prepared_by,
+                approved_by=payload.approved_by,
+                performed_by_initials=ser_perf,
+                verified_by_initials=ser_ver,
+                revisions_data=ser_rev,
+                assigned_technician_id=payload.assigned_technician_id,
+                assigned_engineer_id=payload.assigned_engineer_id,
+                status="OPEN",
+                created_by_user_id=current_user.user_id,
+            )
+            db.add(record)
+            db.flush()
+
+            _seed_auxiliary_pm_checkpoints(
+                db, record, tpl["checkpoints"], overrides=payload.checkpoints
+            )
+            if payload.observations is not None:
+                _replace_auxiliary_pm_observations(db, record, payload.observations)
+
+            created_records.append((record, occ_date))
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to create Auxiliary PM checksheet due to a database constraint ({exc.orig}).",
+        )
+
+    loaded_items = [
+        _serialize_auxiliary_pm(
+            _get_auxiliary_pm_or_404(db, str(rec.aux_pm_id)),
+            scheduled_date=occ_date,
+        )
+        for rec, occ_date in created_records
+    ]
+    occ_dates_out = [occ for _, occ in created_records if occ is not None]
+    msg = (
+        f"Auxiliary PM checksheet '{loaded_items[0].aux_pm_code}' created successfully."
+        if len(loaded_items) == 1
+        else f"Created {len(loaded_items)} Auxiliary PM checksheets successfully."
+    )
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=msg,
+        auxiliary_pm=loaded_items[0],
+        created_count=len(loaded_items),
+        scheduled_dates=occ_dates_out,
+        items=loaded_items,
+    )
+
+
+@router.get(
+    "/auxiliary",
+    response_model=AuxiliaryPMListResponse,
+    status_code=status.HTTP_200_OK,
+)
+def list_auxiliary_pm_checksheets(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    machine_id: Optional[int] = Query(default=None, ge=1),
+    sub_machine_id: Optional[int] = Query(default=None, ge=1),
+    auxiliary_type: Optional[str] = Query(default=None),
+    month_year: Optional[str] = Query(default=None),
+    frequency: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> AuxiliaryPMListResponse:
+    query = _base_auxiliary_pm_query(db)
+
+    if status_filter and status_filter.strip() and status_filter.strip().lower() not in {"all", "all status"}:
+        normalized = _STATUS_QUERY_ALIAS_MAP.get(
+            status_filter.strip().lower(),
+            status_filter.strip().upper(),
+        )
+        query = query.filter(AuxiliaryPMCheckSheet.status == normalized)
+
+    if machine_id is not None:
+        query = query.filter(AuxiliaryPMCheckSheet.machine_id == machine_id)
+
+    if sub_machine_id is not None:
+        query = query.filter(AuxiliaryPMCheckSheet.sub_machine_id == sub_machine_id)
+
+    if auxiliary_type and auxiliary_type.strip() and auxiliary_type.strip().lower() != "all":
+        norm_type = _resolve_auxiliary_type_or_400(auxiliary_type)
+        query = query.filter(AuxiliaryPMCheckSheet.auxiliary_type == norm_type)
+
+    if month_year and month_year.strip():
+        query = query.filter(AuxiliaryPMCheckSheet.month_year == month_year.strip())
+
+    if frequency and frequency.strip() and frequency.strip().lower() != "all":
+        norm_freq = _AUX_FREQ_FILTER_MAP.get(frequency.strip().lower(), frequency.strip())
+        query = query.filter(func.lower(AuxiliaryPMCheckSheet.frequency) == norm_freq.lower())
+
+    if search and search.strip():
+        term = f"%{search.strip().lower()}%"
+        query = (
+            query.outerjoin(AuxiliaryPMCheckSheet.machine)
+            .outerjoin(AuxiliaryPMCheckSheet.sub_machine)
+            .filter(
+                or_(
+                    func.lower(AuxiliaryPMCheckSheet.aux_pm_code).like(term),
+                    func.lower(AuxiliaryPMCheckSheet.equipment_name).like(term),
+                    func.lower(AuxiliaryPMCheckSheet.doc_no).like(term),
+                    func.lower(AuxiliaryPMCheckSheet.month_year).like(term),
+                    func.lower(MachineList.MachineName).like(term),
+                    func.lower(SubMachineList.MachineName).like(term),
+                )
+            )
+        )
+
+    total = int(query.count())
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+    offset = (page - 1) * page_size
+
+    rows = (
+        query.order_by(
+            AuxiliaryPMCheckSheet.month_year.desc(),
+            AuxiliaryPMCheckSheet.aux_pm_id.desc(),
+        )
+        .offset(offset)
+        .limit(page_size)
+        .all()
+    )
+
+    return AuxiliaryPMListResponse(
+        success=True,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=[_serialize_auxiliary_pm(r) for r in rows],
+    )
+
+
+@router.get(
+    "/auxiliary/{aux_pm_identifier}",
+    response_model=AuxiliaryPMSingleResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_view),
+) -> AuxiliaryPMSingleResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    return AuxiliaryPMSingleResponse(
+        success=True,
+        auxiliary_pm=_serialize_auxiliary_pm(record),
+    )
+
+
+@router.put(
+    "/auxiliary/{aux_pm_identifier}",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def update_auxiliary_pm_schedule(
+    aux_pm_identifier: str,
+    payload: AuxiliaryPMScheduleUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    if record.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Auxiliary PM checksheet '{record.aux_pm_code}' is already closed and cannot be edited.",
+        )
+
+    fields_set = payload.model_fields_set
+    if "machine_id" in fields_set or "sub_machine_id" in fields_set:
+        target_machine_id = (
+            payload.machine_id
+            if "machine_id" in fields_set and payload.machine_id is not None
+            else record.machine_id
+        )
+        target_sub_id = (
+            payload.sub_machine_id if "sub_machine_id" in fields_set else record.sub_machine_id
+        )
+        machine, sub_machine = _validate_machine_and_sub_machine(
+            db, target_machine_id, target_sub_id
+        )
+        record.machine_id = machine.MachineId
+        record.sub_machine_id = sub_machine.SubMachineId if sub_machine else None
+
+    if "assigned_technician_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
+        record.assigned_technician_id = payload.assigned_technician_id
+
+    if "assigned_engineer_id" in fields_set:
+        _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+        record.assigned_engineer_id = payload.assigned_engineer_id
+
+    for attr in (
+        "equipment_name", "doc_no", "rev_no", "rev_date",
+        "month_year", "frequency", "prepared_by", "approved_by",
+    ):
+        if attr in fields_set:
+            val = getattr(payload, attr)
+            if attr in {"equipment_name", "doc_no", "rev_no", "month_year", "frequency"} and val is None:
+                continue
+            setattr(record, attr, val)
+
+    if "revisions_data" in fields_set:
+        record.revisions_data = _serialize_json_col(payload.revisions_data)
+        flag_modified(record, "revisions_data")
+
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=f"Auxiliary PM checksheet '{loaded.aux_pm_code}' updated successfully.",
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
+    )
+
+
+@router.delete(
+    "/auxiliary/{aux_pm_identifier}",
+    response_model=AuxiliaryPMDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def delete_auxiliary_pm_schedule(
+    aux_pm_identifier: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(_require_pm_creator),
+) -> AuxiliaryPMDeleteResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    deleted_id = record.aux_pm_id
+    deleted_code = record.aux_pm_code
+    db.delete(record)
+    db.commit()
+    return AuxiliaryPMDeleteResponse(
+        success=True,
+        message=f"Auxiliary PM checksheet '{deleted_code}' deleted successfully.",
+        deleted_aux_pm_id=deleted_id,
+        deleted_aux_pm_code=deleted_code,
+    )
+
+
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/fill",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/fill",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def fill_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    payload: AuxiliaryPMFillSubmitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Auxiliary PM checksheet '{record.aux_pm_code}' is in '{record.status}' status "
+                "and cannot be edited in Stage 1."
+            ),
+        )
+
+    _apply_auxiliary_pm_fill_fields(db, record, payload)
+
+    record.submitted_by_user_id = current_user.user_id
+    if record.status in _STAGE1_ALLOWED_STATUSES:
+        record.status = "IN_PROGRESS"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=f"Auxiliary PM checksheet '{loaded.aux_pm_code}' progress saved by Technician.",
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
+    )
+
+
+@router.post(
+    "/auxiliary/{aux_pm_identifier}/submit",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/submit",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/submit",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def submit_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    payload: Optional[AuxiliaryPMFillSubmitRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage1_technician),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Auxiliary PM checksheet '{record.aux_pm_code}' is currently '{record.status}' "
+                "and cannot be submitted by Technician."
+            ),
+        )
+
+    if payload is not None:
+        _apply_auxiliary_pm_fill_fields(db, record, payload)
+
+    if not record.prepared_by:
+        record.prepared_by = current_user.full_name
+    record.submitted_by_user_id = current_user.user_id
+    record.submitted_at = datetime.now().replace(microsecond=0)
+    record.status = "PENDING_ENGINEER_REVIEW"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=f"Auxiliary PM checksheet '{loaded.aux_pm_code}' submitted for Maintenance Engineer review.",
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
+    )
+
+
+@router.post(
+    "/auxiliary/{aux_pm_identifier}/review",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/review",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/review",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def engineer_review_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    payload: Optional[AuxiliaryPMEngineerReviewRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage2_engineer),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    if record.status != "PENDING_ENGINEER_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Auxiliary PM checksheet '{record.aux_pm_code}' is currently '{record.status}'. "
+                "Stage 2 review requires status 'PENDING_ENGINEER_REVIEW' (Technician must submit Stage 1 first)."
+            ),
+        )
+
+    record.reviewed_by_user_id = current_user.user_id
+    record.reviewed_at = datetime.now().replace(microsecond=0)
+    if payload is not None:
+        clean_eng_remarks, embedded_obs = _strip_embedded_obs_from_engineer_remarks(
+            payload.engineer_remarks
+        )
+        if payload.engineer_remarks is not None:
+            record.engineer_remarks = clean_eng_remarks
+        if "observations" in payload.model_fields_set:
+            _replace_auxiliary_pm_observations(db, record, payload.observations)
+            _clear_stale_embedded_aux_observations(record)
+        elif embedded_obs is not None:
+            _replace_auxiliary_pm_observations(db, record, embedded_obs)
+        if "verified_by_initials" in payload.model_fields_set:
+            record.verified_by_initials = _serialize_json_col(payload.verified_by_initials)
+            flag_modified(record, "verified_by_initials")
+
+    record.status = "PENDING_ADMIN_APPROVAL"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=(
+            f"Auxiliary PM checksheet '{loaded.aux_pm_code}' reviewed by Maintenance Engineer "
+            "and forwarded to Admin for approval."
+        ),
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
+    )
+
+
+@router.post(
+    "/auxiliary/{aux_pm_identifier}/reject",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/reject",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/reject",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def reject_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    payload: Optional[AuxiliaryPMRejectRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_rejector),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    now_dt = datetime.now().replace(microsecond=0)
+    reason = payload.rejection_reason if payload is not None else None
+    extracted_obs: Optional[list[Any]] = None
+    extracted_revs: Optional[list[Any]] = None
+
+    if _is_admin(current_user):
+        if record.status != "PENDING_ADMIN_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Auxiliary PM checksheet '{record.aux_pm_code}' is currently '{record.status}'. "
+                    "Admin can only reject Auxiliary PM checksheets in 'PENDING_ADMIN_APPROVAL' status."
+                ),
+            )
+        clean_reason, extracted_obs, extracted_revs = _strip_embedded_obs_from_admin_remarks(reason)
+        final_reason = clean_reason or "Rejected by Admin."
+        record.status = "REJECTED"
+        record.admin_remarks = final_reason
+        if record.engineer_remarks:
+            clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
+            record.engineer_remarks = clean_eng
+        record.reviewed_by_user_id = None
+        record.reviewed_at = None
+        record.approved_by = None
+        record.approved_by_user_id = None
+        record.approved_at = None
+        record.closed_by_user_id = None
+        record.closed_at = None
+        rejected_by_label = "Admin"
+    else:
+        if record.status != "PENDING_ENGINEER_REVIEW":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Auxiliary PM checksheet '{record.aux_pm_code}' is currently '{record.status}'. "
+                    "Maintenance Engineer can only reject Auxiliary PM checksheets in 'PENDING_ENGINEER_REVIEW' status."
+                ),
+            )
+        clean_reason, extracted_obs = _strip_embedded_obs_from_engineer_remarks(reason)
+        final_reason = clean_reason or "Rejected by Maintenance Engineer."
+        record.status = "REJECTED"
+        record.reviewed_by_user_id = current_user.user_id
+        record.reviewed_at = now_dt
+        record.engineer_remarks = final_reason
+        record.admin_remarks = None
+        rejected_by_label = "Maintenance Engineer"
+
+    if payload is not None and "observations" in payload.model_fields_set:
+        _replace_auxiliary_pm_observations(db, record, payload.observations)
+    elif extracted_obs is not None:
+        _replace_auxiliary_pm_observations(db, record, extracted_obs)
+
+    if payload is not None and "revisions_data" in payload.model_fields_set:
+        record.revisions_data = _serialize_json_col(payload.revisions_data)
+        flag_modified(record, "revisions_data")
+    elif extracted_revs is not None:
+        record.revisions_data = _serialize_json_col(extracted_revs)
+        flag_modified(record, "revisions_data")
+
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=(
+            f"Auxiliary PM checksheet '{loaded.aux_pm_code}' rejected by {rejected_by_label}. "
+            "Returned to Technician for revision and resubmission."
+        ),
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
+    )
+
+
+@router.post(
+    "/auxiliary/{aux_pm_identifier}/approve",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/approve",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/approve",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.post(
+    "/auxiliary/{aux_pm_identifier}/close",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.put(
+    "/auxiliary/{aux_pm_identifier}/close",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+@router.patch(
+    "/auxiliary/{aux_pm_identifier}/close",
+    response_model=AuxiliaryPMMutationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def admin_approve_close_auxiliary_pm_checksheet(
+    aux_pm_identifier: str,
+    payload: Optional[AuxiliaryPMAdminApproveRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_pm_stage3_admin),
+) -> AuxiliaryPMMutationResponse:
+    record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
+    if record.status != "PENDING_ADMIN_APPROVAL":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Auxiliary PM checksheet '{record.aux_pm_code}' is currently '{record.status}'. "
+                "Stage 3 approval requires status 'PENDING_ADMIN_APPROVAL' "
+                "(Technician Stage 1 submission and Maintenance Engineer Stage 2 review must be completed first)."
+            ),
+        )
+
+    now_dt = datetime.now().replace(microsecond=0)
+    record.approved_by_user_id = current_user.user_id
+    record.approved_at = now_dt
+    record.closed_by_user_id = current_user.user_id
+    record.closed_at = now_dt
+    if payload is not None and payload.approved_by:
+        record.approved_by = payload.approved_by
+    elif not record.approved_by:
+        record.approved_by = current_user.full_name
+
+    if payload is not None:
+        clean_adm_remarks, embedded_obs, embedded_revs = _strip_embedded_obs_from_admin_remarks(
+            payload.admin_remarks
+        )
+        if payload.admin_remarks is not None:
+            record.admin_remarks = clean_adm_remarks
+        if "observations" in payload.model_fields_set:
+            _replace_auxiliary_pm_observations(db, record, payload.observations)
+            _clear_stale_embedded_aux_observations(record)
+        elif embedded_obs is not None:
+            _replace_auxiliary_pm_observations(db, record, embedded_obs)
+        if "revisions_data" in payload.model_fields_set:
+            record.revisions_data = _serialize_json_col(payload.revisions_data)
+            flag_modified(record, "revisions_data")
+        elif embedded_revs is not None:
+            record.revisions_data = _serialize_json_col(embedded_revs)
+            flag_modified(record, "revisions_data")
+
+    record.status = "CLOSED"
+    record.updated_at = func.sysdatetime()
+    db.commit()
+
+    loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
+    return AuxiliaryPMMutationResponse(
+        success=True,
+        message=f"Auxiliary PM checksheet '{loaded.aux_pm_code}' approved and closed by Admin.",
+        auxiliary_pm=_serialize_auxiliary_pm(loaded),
     )
 
 

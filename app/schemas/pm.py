@@ -1354,3 +1354,675 @@ class DailyPMDeleteResponse(BaseModel):
     message: str
     deleted_daily_pm_id: int
     deleted_pm_code: str
+
+
+# ===========================================================================
+# Auxiliary PM Check Sheets (MTC / HOPPER_DRYER / VACUUM_LOADER)
+# Tables: dbo.AuxiliaryPMCheckSheets, dbo.AuxiliaryPMCheckPoints, dbo.AuxiliaryPMObservations
+# ===========================================================================
+
+AuxiliaryPMType = Literal["MTC", "HOPPER_DRYER", "VACUUM_LOADER"]
+
+_AUXILIARY_TYPE_MAP = {
+    "mtc": "MTC",
+    "mould temperature controller": "MTC",
+    "mold temperature controller": "MTC",
+    "hopper_dryer": "HOPPER_DRYER",
+    "hopper dryer": "HOPPER_DRYER",
+    "hopper-dryer": "HOPPER_DRYER",
+    "hopperdryer": "HOPPER_DRYER",
+    "hot air dryer": "HOPPER_DRYER",
+    "hopper air dryer": "HOPPER_DRYER",
+    "vacuum_loader": "VACUUM_LOADER",
+    "vacuum loader": "VACUUM_LOADER",
+    "vacuum-loader": "VACUUM_LOADER",
+    "vacuumloader": "VACUUM_LOADER",
+    "twin_loader": "VACUUM_LOADER",
+    "twin loader": "VACUUM_LOADER",
+    "twin-loader": "VACUUM_LOADER",
+    "twinloader": "VACUUM_LOADER",
+}
+
+
+def _normalize_auxiliary_type(value: Any) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        raise ValueError("auxiliary_type is required (MTC, HOPPER_DRYER, or VACUUM_LOADER).")
+    key = cleaned.lower()
+    if key in _AUXILIARY_TYPE_MAP:
+        return _AUXILIARY_TYPE_MAP[key]
+    upper = cleaned.upper()
+    if upper in {"MTC", "HOPPER_DRYER", "VACUUM_LOADER"}:
+        return upper
+    raise ValueError("auxiliary_type must be one of: MTC, HOPPER_DRYER, VACUUM_LOADER.")
+
+
+def _normalize_auxiliary_checkpoint_frequency(value: Any) -> str:
+    if value is None or str(value).strip() == "":
+        return "Daily"
+    key = str(value).strip().lower()
+    mapping = {
+        "d": "Daily",
+        "daily": "Daily",
+        "w": "Weekly",
+        "weekly": "Weekly",
+        "m": "Monthly",
+        "monthly": "Monthly",
+    }
+    if key in mapping:
+        return mapping[key]
+    raise ValueError("frequency must be one of: Daily (D), Weekly (W), Monthly (M).")
+
+
+class AuxiliaryPMCheckPointTemplateOut(BaseModel):
+    s_no: int
+    check_point: str
+    frequency: DailyPMFrequencyType
+    where_to_check: Optional[str] = None
+    how_to_check: Optional[str] = None
+    reaction_plan: Optional[str] = None
+
+
+class AuxiliaryPMCheckPointTemplateListResponse(BaseModel):
+    success: bool = True
+    auxiliary_type: AuxiliaryPMType
+    equipment_name: str
+    doc_no: str
+    rev_no: str
+    rev_date: Optional[date] = None
+    total: int
+    checkpoints: list[AuxiliaryPMCheckPointTemplateOut] = Field(default_factory=list)
+
+
+class AuxiliaryPMCheckPointIn(BaseModel):
+    checkpoint_id: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("checkpoint_id", "checkpointId"),
+    )
+    s_no: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("s_no", "sNo", "sno", "no"),
+    )
+    check_point: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        validation_alias=AliasChoices("check_point", "checkPoint", "checkpoint"),
+    )
+    frequency: Optional[DailyPMFrequencyType] = Field(
+        default=None,
+        validation_alias=AliasChoices("frequency", "freq", "Frequency"),
+    )
+    where_to_check: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        validation_alias=AliasChoices("where_to_check", "whereToCheck", "where_to_check_spec", "specification"),
+    )
+    how_to_check: Optional[str] = Field(
+        default=None,
+        max_length=300,
+        validation_alias=AliasChoices("how_to_check", "howToCheck"),
+    )
+    reaction_plan: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        validation_alias=AliasChoices("reaction_plan", "reactionPlan"),
+    )
+    days_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("days_data", "daysData", "days"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_auxiliary_checkpoint_frequency(value)
+
+    @field_validator("check_point", "where_to_check", "reaction_plan", mode="before")
+    @classmethod
+    def validate_long_texts(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=500)
+
+    @field_validator("how_to_check", mode="before")
+    @classmethod
+    def validate_how(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=300)
+
+
+class AuxiliaryPMObservationIn(BaseModel):
+    row_no: int = Field(
+        ...,
+        ge=1,
+        le=20,
+        validation_alias=AliasChoices("row_no", "rowNo", "row", "s_no", "sNo"),
+    )
+    obs_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("obs_date", "obsDate", "date", "entry_date"),
+    )
+    cp_no: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        validation_alias=AliasChoices("cp_no", "cpNo"),
+    )
+    observation_and_actions: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "observation_and_actions",
+            "observationAndActions",
+            "observation_and_action",
+            "observationAndAction",
+            "observation",
+            "obs",
+            "action",
+        ),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("obs_date", mode="before")
+    @classmethod
+    def validate_obs_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("cp_no", mode="before")
+    @classmethod
+    def validate_cp_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("observation_and_actions", mode="before")
+    @classmethod
+    def validate_obs_text(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class AuxiliaryPMCreate(BaseModel):
+    """Create an Auxiliary PM CheckSheet (MTC / HOPPER_DRYER / VACUUM_LOADER — Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("machine_id", "machineId", "MachineId"),
+    )
+    sub_machine_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"),
+    )
+    auxiliary_type: AuxiliaryPMType = Field(
+        ...,
+        validation_alias=AliasChoices("auxiliary_type", "auxiliaryType", "aux_type", "auxType", "type"),
+    )
+    equipment_name: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("equipment_name", "equipmentName"),
+    )
+    doc_no: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        validation_alias=AliasChoices("doc_no", "docNo"),
+    )
+    rev_no: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("rev_no", "revNo"),
+    )
+    rev_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("rev_date", "revDate"),
+    )
+    month_year: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("month_year", "monthYear", "scheduled_date", "scheduledDate", "date"),
+    )
+    start_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("start_date", "startDate", "from_date", "fromDate"),
+    )
+    end_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("end_date", "endDate", "to_date", "toDate"),
+    )
+    frequency: DailyPMFrequencyType = Field(
+        default="Daily",
+        validation_alias=AliasChoices("frequency", "Frequency"),
+    )
+    prepared_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("prepared_by", "preparedBy"),
+    )
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
+    )
+    performed_by_initials: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("performed_by_initials", "performedByInitials", "performedBy"),
+    )
+    verified_by_initials: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
+    )
+    revisions_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+    assigned_technician_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"),
+    )
+    assigned_engineer_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"),
+    )
+    checkpoints: Optional[list[AuxiliaryPMCheckPointIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("checkpoints", "check_points", "checkPoints"),
+    )
+    observations: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations", "observations_data", "observationsData"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", mode="before")
+    @classmethod
+    def validate_machine_id(cls, value: Any) -> int:
+        parsed = _parse_optional_int_id(value)
+        if parsed is None or parsed < 1:
+            raise ValueError("Valid machine_id is required.")
+        return parsed
+
+    @field_validator("sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_optional_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("auxiliary_type", mode="before")
+    @classmethod
+    def validate_aux_type(cls, value: Any) -> str:
+        return _normalize_auxiliary_type(value)
+
+    @field_validator("equipment_name", "prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("rev_date", "start_date", "end_date", mode="before")
+    @classmethod
+    def validate_dates(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("month_year", mode="before")
+    @classmethod
+    def validate_month_year(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_month_year(value)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> str:
+        return _normalize_daily_pm_frequency(value)
+
+    @model_validator(mode="after")
+    def validate_schedule_dates(self) -> "AuxiliaryPMCreate":
+        if self.start_date is not None and self.end_date is not None:
+            if self.end_date < self.start_date:
+                raise ValueError("end_date must be greater than or equal to start_date.")
+        elif self.start_date is None and self.end_date is not None:
+            raise ValueError("start_date is required when end_date is provided.")
+        elif self.start_date is not None and self.end_date is None:
+            if self.month_year is None:
+                self.month_year = self.start_date.strftime("%Y-%m")
+        elif self.month_year is None:
+            raise ValueError("Either month_year or start_date/end_date is required.")
+        return self
+
+
+class AuxiliaryPMScheduleUpdate(BaseModel):
+    """Update Auxiliary PM CheckSheet schedule/header (Admin & Maintenance Engineer ONLY)."""
+
+    machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("machine_id", "machineId", "MachineId"))
+    sub_machine_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("sub_machine_id", "subMachineId", "SubMachineId"))
+    equipment_name: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("equipment_name", "equipmentName"))
+    doc_no: Optional[str] = Field(default=None, max_length=50, validation_alias=AliasChoices("doc_no", "docNo"))
+    rev_no: Optional[str] = Field(default=None, max_length=20, validation_alias=AliasChoices("rev_no", "revNo"))
+    rev_date: Optional[date] = Field(default=None, validation_alias=AliasChoices("rev_date", "revDate"))
+    month_year: Optional[str] = Field(default=None, validation_alias=AliasChoices("month_year", "monthYear"))
+    frequency: Optional[DailyPMFrequencyType] = Field(default=None, validation_alias=AliasChoices("frequency", "Frequency"))
+    prepared_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("prepared_by", "preparedBy"))
+    approved_by: Optional[str] = Field(default=None, max_length=150, validation_alias=AliasChoices("approved_by", "approvedBy"))
+    revisions_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+    assigned_technician_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_technician_id", "assignedTechnicianId", "technicianId"))
+    assigned_engineer_id: Optional[int] = Field(default=None, ge=1, validation_alias=AliasChoices("assigned_engineer_id", "assignedEngineerId", "engineerId"))
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("machine_id", "sub_machine_id", "assigned_technician_id", "assigned_engineer_id", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> Optional[int]:
+        return _parse_optional_int_id(value)
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("month_year", mode="before")
+    @classmethod
+    def validate_month_year(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_month_year(value)
+
+    @field_validator("frequency", mode="before")
+    @classmethod
+    def validate_frequency(cls, value: Any) -> Optional[str]:
+        if value is None or str(value).strip() == "":
+            return None
+        return _normalize_daily_pm_frequency(value)
+
+    @field_validator("doc_no", mode="before")
+    @classmethod
+    def validate_doc_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=50)
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("equipment_name", "prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+
+class AuxiliaryPMFillSubmitRequest(BaseModel):
+    """Stage 1 — Technician fills checkpoint days_data, observations (rows 1..10), initials, revisions and saves or submits."""
+
+    checkpoints: Optional[list[AuxiliaryPMCheckPointIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("checkpoints", "check_points", "checkPoints"),
+    )
+    marks: Optional[dict[str, Any]] = Field(
+        default=None,
+        validation_alias=AliasChoices("marks", "entries_data", "entriesData"),
+    )
+    observations: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations", "observations_data", "observationsData"),
+    )
+    performed_by_initials: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("performed_by_initials", "performedByInitials", "performedBy"),
+    )
+    verified_by_initials: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
+    )
+    revisions_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+    rev_no: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        validation_alias=AliasChoices("rev_no", "revNo"),
+    )
+    rev_date: Optional[date] = Field(
+        default=None,
+        validation_alias=AliasChoices("rev_date", "revDate"),
+    )
+    prepared_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("prepared_by", "preparedBy"),
+    )
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
+    )
+    technician_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("technician_remarks", "technicianRemarks", "remarks", "notes"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("rev_no", mode="before")
+    @classmethod
+    def validate_rev_no(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=20)
+
+    @field_validator("rev_date", mode="before")
+    @classmethod
+    def validate_rev_date(cls, value: Any) -> Optional[date]:
+        return _parse_optional_date(value)
+
+    @field_validator("prepared_by", "approved_by", mode="before")
+    @classmethod
+    def validate_names(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("technician_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class AuxiliaryPMEngineerReviewRequest(BaseModel):
+    """Stage 2 — Maintenance Engineer reviews Technician-submitted Auxiliary PM sheet."""
+
+    engineer_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("engineer_remarks", "engineerRemarks", "reviewRemarks", "remarks"),
+    )
+    observations: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations", "observations_data", "observationsData"),
+    )
+    verified_by_initials: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("engineer_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class AuxiliaryPMRejectRequest(PMRejectRequest):
+    """Maintenance Engineer (Stage 2) or Admin (Stage 3) rejection request for Auxiliary PM."""
+
+    observations: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations", "observations_data", "observationsData"),
+    )
+    revisions_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+
+
+class AuxiliaryPMAdminApproveRequest(BaseModel):
+    """Stage 3 — Admin approves & closes reviewed Auxiliary PM sheet."""
+
+    approved_by: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        validation_alias=AliasChoices("approved_by", "approvedBy"),
+    )
+    admin_remarks: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("admin_remarks", "adminRemarks", "approvalRemarks", "remarks"),
+    )
+    observations: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("observations", "observations_data", "observationsData"),
+    )
+    revisions_data: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("approved_by", mode="before")
+    @classmethod
+    def validate_approved_by(cls, value: Any) -> Optional[str]:
+        return _clean_text(value, max_length=150)
+
+    @field_validator("admin_remarks", mode="before")
+    @classmethod
+    def validate_remarks(cls, value: Any) -> Optional[str]:
+        return _clean_text(value)
+
+
+class AuxiliaryPMCheckPointOut(BaseModel):
+    checkpoint_id: int
+    aux_pm_id: int
+    s_no: int
+    check_point: str
+    frequency: str
+    where_to_check: Optional[str] = None
+    how_to_check: Optional[str] = None
+    reaction_plan: Optional[str] = None
+    days_data: Optional[Any] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class AuxiliaryPMObservationOut(BaseModel):
+    obs_id: int
+    aux_pm_id: int
+    row_no: int
+    obs_date: Optional[date] = None
+    cp_no: Optional[str] = None
+    observation_and_actions: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class AuxiliaryPMOut(BaseModel):
+    aux_pm_id: int
+    aux_pm_code: str
+    auxiliary_type: AuxiliaryPMType
+    equipment_name: str
+    doc_no: str
+    rev_no: str
+    rev_date: Optional[date] = None
+
+    machine_id: int
+    machine_name: str
+    main_machine: str
+    sub_machine_id: Optional[int] = None
+    sub_machine_name: Optional[str] = None
+    sub_category: Optional[str] = None
+
+    month_year: str
+    scheduled_date: Optional[date] = None
+    frequency: str
+
+    prepared_by: Optional[str] = None
+    approved_by: Optional[str] = None
+    performed_by_initials: Optional[Any] = None
+    verified_by_initials: Optional[Any] = None
+    revisions_data: Optional[Any] = None
+
+    status: PMStatusType
+    status_display: str
+
+    created_by_user_id: int
+    created_by_user: Optional[PMUserRef] = None
+    assigned_technician_id: Optional[int] = None
+    assigned_technician_user: Optional[PMUserRef] = None
+    assigned_engineer_id: Optional[int] = None
+    assigned_engineer_user: Optional[PMUserRef] = None
+
+    # Stage 1: Technician
+    submitted_by_user_id: Optional[int] = None
+    submitted_by_user: Optional[PMUserRef] = None
+    submitted_at: Optional[datetime] = None
+    technician_remarks: Optional[str] = None
+
+    # Stage 2: Maintenance Engineer
+    reviewed_by_user_id: Optional[int] = None
+    reviewed_by_user: Optional[PMUserRef] = None
+    reviewed_at: Optional[datetime] = None
+    engineer_remarks: Optional[str] = None
+
+    # Stage 3: Admin
+    approved_by_user_id: Optional[int] = None
+    approved_by_user: Optional[PMUserRef] = None
+    approved_at: Optional[datetime] = None
+    closed_by_user_id: Optional[int] = None
+    closed_by_user: Optional[PMUserRef] = None
+    closed_at: Optional[datetime] = None
+    admin_remarks: Optional[str] = None
+    rejection_reason: Optional[str] = None
+
+    # Child Tables
+    checkpoints: list[AuxiliaryPMCheckPointOut] = Field(default_factory=list)
+    observations: list[AuxiliaryPMObservationOut] = Field(default_factory=list)
+
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class AuxiliaryPMListResponse(BaseModel):
+    success: bool = True
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[AuxiliaryPMOut] = Field(default_factory=list)
+
+
+class AuxiliaryPMSingleResponse(BaseModel):
+    success: bool = True
+    auxiliary_pm: AuxiliaryPMOut
+
+
+class AuxiliaryPMMutationResponse(BaseModel):
+    success: bool = True
+    message: str
+    auxiliary_pm: AuxiliaryPMOut
+    created_count: int = 1
+    scheduled_dates: list[date] = Field(default_factory=list)
+    items: list[AuxiliaryPMOut] = Field(default_factory=list)
+
+
+class AuxiliaryPMDeleteResponse(BaseModel):
+    success: bool = True
+    message: str
+    deleted_aux_pm_id: int
+    deleted_aux_pm_code: str

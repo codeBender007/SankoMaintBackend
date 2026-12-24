@@ -1,6 +1,13 @@
 from app.models.breakdown import MachineBreakdown
 from app.models.machine import MachineList, SubMachineList
-from app.models.pm import DailyPMCheckSheet, PMCheckItem, PMCheckSheet
+from app.models.pm import (
+    AuxiliaryPMCheckPoint,
+    AuxiliaryPMCheckSheet,
+    AuxiliaryPMObservation,
+    DailyPMCheckSheet,
+    PMCheckItem,
+    PMCheckSheet,
+)
 from app.models.rca import (
     MachineRCA,
     MachineRCACapaAction,
@@ -17,6 +24,9 @@ from app.models.spare_part import (
 from app.models.user import Permission, Role, RolePermission, User
 
 __all__ = [
+    "AuxiliaryPMCheckPoint",
+    "AuxiliaryPMCheckSheet",
+    "AuxiliaryPMObservation",
     "BreakdownSparePartUsed",
     "DailyPMCheckSheet",
     "MachineBreakdown",
