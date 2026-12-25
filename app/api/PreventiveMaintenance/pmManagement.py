@@ -6,7 +6,7 @@ import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_
+from sqlalchemy import func, inspect as sa_inspect, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,7 +33,10 @@ from app.models.pm import (
     PMCheckItem,
     PMCheckSheet,
 )
+from app.models.spare_part import SparePart, SparePartTransaction
 from app.models.user import RolePermission, User
+from app.schemas.spare_part import compute_spare_part_status
+from app.utils.spare_part_transactions import build_spare_part_transaction
 from app.schemas.pm import (
     AuxiliaryPMAdminApproveRequest,
     AuxiliaryPMCheckPointIn,
@@ -63,6 +66,8 @@ from app.schemas.pm import (
     DailyPMMutationResponse,
     DailyPMOut,
     DailyPMRejectRequest,
+    PMSparePartUsedIn,
+    PMSparePartUsedOut,
     DailyPMScheduleUpdate,
     DailyPMSingleResponse,
     PMAdminApproveRequest,
@@ -517,6 +522,174 @@ def _pm_sno_sort_key(s_no: str):
         return (2, 0, cleaned)
 
 
+def _get_pm_spare_parts_used(db: Optional[Session], pm_code: Optional[str]) -> list[PMSparePartUsedOut]:
+    """Compute net spare parts used for a PM checksheet from SparePartTransactions (DEDUCT - RETURN)."""
+    if db is None or not pm_code:
+        return []
+    txns = (
+        db.query(SparePartTransaction)
+        .filter(SparePartTransaction.issued_to_reference == pm_code)
+        .order_by(SparePartTransaction.transaction_id.asc())
+        .all()
+    )
+    if not txns:
+        return []
+    net_by_part: dict[int, int] = {}
+    name_by_part: dict[int, str] = {}
+    for txn in txns:
+        pid = int(txn.PartId)
+        ttype = str(txn.transaction_type or "").strip().upper()
+        qty = int(txn.quantity or 0)
+        if ttype == "DEDUCT":
+            net_by_part[pid] = net_by_part.get(pid, 0) + qty
+        elif ttype in ("RETURN", "ADD"):
+            net_by_part[pid] = net_by_part.get(pid, 0) - qty
+        if txn.part_name and pid not in name_by_part:
+            name_by_part[pid] = txn.part_name
+
+    active_ids = [pid for pid, q in net_by_part.items() if q > 0]
+    if not active_ids:
+        return []
+    parts_map = {
+        int(p.PartId): p
+        for p in db.query(SparePart).filter(SparePart.PartId.in_(active_ids)).all()
+    }
+    results: list[PMSparePartUsedOut] = []
+    for pid in active_ids:
+        part = parts_map.get(pid)
+        results.append(
+            PMSparePartUsedOut(
+                PartId=pid,
+                part_id=pid,
+                part_name=(part.PartName if part else name_by_part.get(pid, f"Part #{pid}")),
+                part_code=f"SP-{pid:03d}",
+                quantity_used=net_by_part[pid],
+                uom=(part.UOM if part and part.UOM else "pcs"),
+            )
+        )
+    return results
+
+
+def _sync_pm_spare_parts_usage(
+    db: Session,
+    *,
+    pm_code: str,
+    machine_id: Optional[int],
+    machine_name: Optional[str],
+    spare_parts_used: Optional[list[PMSparePartUsedIn]],
+    current_user: User,
+) -> None:
+    """
+    Atomically sync PM spare parts usage via idempotent delta deduction/restoration.
+    - Re-saving a draft with the same quantities deducts 0 (no double-deduction).
+    - Increasing a quantity deducts only the positive delta after validating AvailableStock.
+    - Reducing or removing a part restores the delta back to AvailableStock with a RETURN transaction.
+    """
+    if spare_parts_used is None or not pm_code:
+        return
+
+    # 1. Previously committed net quantities for this PM record
+    existing_txns = (
+        db.query(SparePartTransaction)
+        .filter(SparePartTransaction.issued_to_reference == pm_code)
+        .all()
+    )
+    committed_by_part: dict[int, int] = {}
+    for txn in existing_txns:
+        pid = int(txn.PartId)
+        ttype = str(txn.transaction_type or "").strip().upper()
+        qty = int(txn.quantity or 0)
+        if ttype == "DEDUCT":
+            committed_by_part[pid] = committed_by_part.get(pid, 0) + qty
+        elif ttype in ("RETURN", "ADD"):
+            committed_by_part[pid] = committed_by_part.get(pid, 0) - qty
+
+    # 2. Aggregate requested quantities by PartId
+    requested_by_part: dict[int, int] = {}
+    for item in spare_parts_used:
+        if item.PartId is None or item.quantity_used is None:
+            continue
+        pid = int(item.PartId)
+        qty = int(item.quantity_used)
+        if qty > 0:
+            requested_by_part[pid] = requested_by_part.get(pid, 0) + qty
+
+    all_part_ids = sorted(set(committed_by_part.keys()) | set(requested_by_part.keys()))
+    if not all_part_ids:
+        return
+
+    now_dt = datetime.now().replace(microsecond=0)
+    for pid in all_part_ids:
+        committed_qty = max(0, committed_by_part.get(pid, 0))
+        requested_qty = requested_by_part.get(pid, 0)
+        delta = requested_qty - committed_qty
+        if delta == 0:
+            continue
+
+        part = db.query(SparePart).filter(SparePart.PartId == pid).first()
+        if part is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Spare part with PartId {pid} not found.",
+            )
+
+        previous_stock = int(part.AvailableStock or 0)
+        if delta > 0:
+            if previous_stock < delta:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Insufficient stock for spare part '{part.PartName}' "
+                        f"(PartId {part.PartId}): requested {delta} additional, "
+                        f"available {previous_stock}."
+                    ),
+                )
+            updated_stock = previous_stock - delta
+            part.AvailableStock = updated_stock
+            part.Status = compute_spare_part_status(updated_stock, part.MinStock)
+            part.UpdatedAt = func.sysdatetime()
+            build_spare_part_transaction(
+                db,
+                part_id=part.PartId,
+                part_name=part.PartName,
+                transaction_type="DEDUCT",
+                quantity=delta,
+                previous_stock=previous_stock,
+                updated_stock=updated_stock,
+                machine_id=machine_id,
+                machine_name=machine_name,
+                breakdown_id=None,
+                issued_to_reference=pm_code,
+                purpose="Preventive Maintenance",
+                transaction_date=now_dt,
+                updated_by_user_id=current_user.user_id,
+                updated_by_name=current_user.full_name,
+            )
+        else:
+            restore_qty = -delta
+            updated_stock = previous_stock + restore_qty
+            part.AvailableStock = updated_stock
+            part.Status = compute_spare_part_status(updated_stock, part.MinStock)
+            part.UpdatedAt = func.sysdatetime()
+            build_spare_part_transaction(
+                db,
+                part_id=part.PartId,
+                part_name=part.PartName,
+                transaction_type="RETURN",
+                quantity=restore_qty,
+                previous_stock=previous_stock,
+                updated_stock=updated_stock,
+                machine_id=machine_id,
+                machine_name=machine_name,
+                breakdown_id=None,
+                issued_to_reference=pm_code,
+                purpose="Preventive Maintenance Adjustment",
+                transaction_date=now_dt,
+                updated_by_user_id=current_user.user_id,
+                updated_by_name=current_user.full_name,
+            )
+
+
 def _serialize_pm(item: PMCheckSheet) -> PMOut:
     machine = item.machine
     sub_machine = item.sub_machine
@@ -619,6 +792,7 @@ def _serialize_pm(item: PMCheckSheet) -> PMOut:
         admin_remarks=item.admin_remarks,
         rejection_reason=rejection_reason,
         items=items_out,
+        spare_parts_used=_get_pm_spare_parts_used(sa_inspect(item).session, item.pm_code),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -1288,6 +1462,7 @@ def _serialize_daily_pm(
         closed_at=item.closed_at,
         admin_remarks=clean_adm_remarks,
         rejection_reason=rejection_reason,
+        spare_parts_used=_get_pm_spare_parts_used(sa_inspect(item).session, item.pm_code),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -1725,6 +1900,16 @@ def fill_daily_pm_checksheet(
         closed_days=closed_days if allow_closed_reopen else None,
     )
 
+    if payload.spare_parts_used is not None:
+        _sync_pm_spare_parts_usage(
+            db,
+            pm_code=record.pm_code,
+            machine_id=record.machine_id,
+            machine_name=record.machine.MachineName if record.machine else None,
+            spare_parts_used=payload.spare_parts_used,
+            current_user=current_user,
+        )
+
     record.submitted_by_user_id = current_user.user_id
     if record.status in _STAGE1_ALLOWED_STATUSES or (allow_closed_reopen and record.status == "CLOSED"):
         record.status = "IN_PROGRESS"
@@ -1810,6 +1995,15 @@ def submit_daily_pm_checksheet(
             day_statuses=day_statuses if (allow_closed_reopen or day_statuses) else None,
             closed_days=closed_days if allow_closed_reopen else None,
         )
+        if payload.spare_parts_used is not None:
+            _sync_pm_spare_parts_usage(
+                db,
+                pm_code=record.pm_code,
+                machine_id=record.machine_id,
+                machine_name=record.machine.MachineName if record.machine else None,
+                spare_parts_used=payload.spare_parts_used,
+                current_user=current_user,
+            )
     elif day_statuses:
         next_entries = _ensure_entries_dict(existing_entries)
         next_entries["dayStatuses"] = dict(day_statuses)
@@ -2584,6 +2778,7 @@ def _serialize_auxiliary_pm(
         rejection_reason=rejection_reason,
         checkpoints=checkpoints_out,
         observations=observations_out,
+        spare_parts_used=_get_pm_spare_parts_used(sa_inspect(item).session, item.aux_pm_code),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -3003,6 +3198,72 @@ def delete_auxiliary_pm_schedule(
     )
 
 
+def _extract_aux_day_statuses(
+    perf_obj: Any, *, sheet_status: Optional[str] = None
+) -> dict[str, str]:
+    statuses: dict[str, str] = {}
+    if isinstance(perf_obj, dict):
+        raw_ds = perf_obj.get("_dayStatuses") or perf_obj.get("dayStatuses")
+        if isinstance(raw_ds, dict):
+            for k, v in raw_ds.items():
+                sk = str(k).strip()
+                sv = str(v or "").strip().upper()
+                if sk.isdigit() and sv:
+                    statuses[str(int(sk))] = sv
+        if str(sheet_status or "").strip().upper() == "CLOSED" and not statuses:
+            for k, v in perf_obj.items():
+                sk = str(k).strip()
+                if sk.isdigit() and str(v or "").strip():
+                    statuses[str(int(sk))] = "CLOSED"
+    return statuses
+
+
+def _detect_aux_target_days(
+    existing_perf: Any,
+    payload: Optional[AuxiliaryPMFillSubmitRequest],
+    closed_days: set[str],
+) -> list[str]:
+    if payload is None:
+        return []
+    found: set[str] = set()
+    inc_perf = payload.performed_by_initials
+    if isinstance(inc_perf, dict):
+        inc_ds = inc_perf.get("_dayStatuses") or inc_perf.get("dayStatuses")
+        if isinstance(inc_ds, dict):
+            for k, v in inc_ds.items():
+                sk = str(k).strip()
+                sv = str(v or "").strip().upper()
+                if sk.isdigit() and sv in ("IN_PROGRESS", "DRAFT", "PENDING_ENGINEER_REVIEW", "REJECTED"):
+                    found.add(str(int(sk)))
+        old_perf = existing_perf if isinstance(existing_perf, dict) else {}
+        for k, v in inc_perf.items():
+            sk = str(k).strip()
+            if sk.isdigit() and str(v or "").strip():
+                dkey = str(int(sk))
+                if dkey not in closed_days and str(old_perf.get(sk, old_perf.get(dkey, "")) or "").strip() != str(v).strip():
+                    found.add(dkey)
+    if not found and isinstance(payload.checkpoints, list):
+        for cp in payload.checkpoints:
+            dd = getattr(cp, "days_data", None)
+            if isinstance(dd, dict):
+                for dk, val in dd.items():
+                    sk = str(dk).strip()
+                    if sk.isdigit() and str(val or "").strip() and str(val).strip().upper() != "NOT_CHECKED":
+                        dkey = str(int(sk))
+                        if dkey not in closed_days:
+                            found.add(dkey)
+    return sorted(found, key=lambda x: int(x))
+
+
+def _persist_aux_day_statuses(record: AuxiliaryPMCheckSheet, day_statuses: dict[str, str]) -> None:
+    perf = _deserialize_json_col(record.performed_by_initials)
+    if not isinstance(perf, dict):
+        perf = {}
+    perf["_dayStatuses"] = dict(day_statuses)
+    record.performed_by_initials = _serialize_json_col(perf)
+    flag_modified(record, "performed_by_initials")
+
+
 @router.put(
     "/auxiliary/{aux_pm_identifier}/fill",
     response_model=AuxiliaryPMMutationResponse,
@@ -3020,7 +3281,13 @@ def fill_auxiliary_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> AuxiliaryPMMutationResponse:
     record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
-    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+    allow_closed_reopen = str(record.frequency or "").strip().lower() in ("d", "daily", "w", "weekly")
+    allowed_statuses = (
+        _DAILY_STAGE1_ALLOWED_STATUSES | {"CLOSED"}
+        if allow_closed_reopen
+        else _DAILY_STAGE1_ALLOWED_STATUSES
+    )
+    if record.status not in allowed_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -3029,10 +3296,42 @@ def fill_auxiliary_pm_checksheet(
             ),
         )
 
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=record.status)
+    closed_days = {d for d, st in day_statuses.items() if st == "CLOSED"}
+    target_days = _detect_aux_target_days(existing_perf, payload, closed_days)
+
+    if allow_closed_reopen and target_days:
+        blocked = [d for d in target_days if d in closed_days]
+        if blocked:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {', '.join(blocked)} of Auxiliary PM checksheet '{record.aux_pm_code}' "
+                    "is already approved and closed and cannot be edited."
+                ),
+            )
+        for d in target_days:
+            day_statuses[d] = "IN_PROGRESS"
+
     _apply_auxiliary_pm_fill_fields(db, record, payload)
+    if allow_closed_reopen or day_statuses:
+        for cd in closed_days:
+            day_statuses[cd] = "CLOSED"
+        _persist_aux_day_statuses(record, day_statuses)
+
+    if payload.spare_parts_used is not None:
+        _sync_pm_spare_parts_usage(
+            db,
+            pm_code=record.aux_pm_code,
+            machine_id=record.machine_id,
+            machine_name=record.machine.MachineName if record.machine else None,
+            spare_parts_used=payload.spare_parts_used,
+            current_user=current_user,
+        )
 
     record.submitted_by_user_id = current_user.user_id
-    if record.status in _STAGE1_ALLOWED_STATUSES:
+    if record.status in _STAGE1_ALLOWED_STATUSES or (allow_closed_reopen and record.status == "CLOSED"):
         record.status = "IN_PROGRESS"
     record.updated_at = func.sysdatetime()
     db.commit()
@@ -3067,7 +3366,13 @@ def submit_auxiliary_pm_checksheet(
     current_user: User = Depends(_require_pm_stage1_technician),
 ) -> AuxiliaryPMMutationResponse:
     record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
-    if record.status not in _DAILY_STAGE1_ALLOWED_STATUSES:
+    allow_closed_reopen = str(record.frequency or "").strip().lower() in ("d", "daily", "w", "weekly")
+    allowed_statuses = (
+        _DAILY_STAGE1_ALLOWED_STATUSES | {"CLOSED"}
+        if allow_closed_reopen
+        else _DAILY_STAGE1_ALLOWED_STATUSES
+    )
+    if record.status not in allowed_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -3076,8 +3381,60 @@ def submit_auxiliary_pm_checksheet(
             ),
         )
 
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=record.status)
+    closed_days = {d for d, st in day_statuses.items() if st == "CLOSED"}
+    target_days = _detect_aux_target_days(existing_perf, payload, closed_days)
+
+    if allow_closed_reopen and target_days:
+        blocked = [d for d in target_days if d in closed_days]
+        if blocked:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {', '.join(blocked)} of Auxiliary PM checksheet '{record.aux_pm_code}' "
+                    "is already approved and closed and cannot be re-submitted."
+                ),
+            )
+        # Reject strictly future target days (> today)
+        my_parts = str(record.month_year or "").strip().split("-")
+        if len(my_parts) >= 2 and my_parts[0].isdigit() and my_parts[1].isdigit():
+            y_val, m_val = int(my_parts[0]), int(my_parts[1])
+            today_local = date.today()
+            max_day = calendar.monthrange(y_val, m_val)[1]
+            for d in target_days:
+                d_int = int(d)
+                if 1 <= d_int <= max_day and date(y_val, m_val, d_int) > today_local:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Day {d_int} ({y_val:04d}-{m_val:02d}-{d_int:02d}) is in the future and cannot be submitted yet.",
+                    )
+        for d in target_days:
+            day_statuses[d] = "PENDING_ENGINEER_REVIEW"
+    elif allow_closed_reopen and record.status == "CLOSED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Auxiliary PM checksheet '{record.aux_pm_code}' has no open day selected for submission."
+            ),
+        )
+
     if payload is not None:
         _apply_auxiliary_pm_fill_fields(db, record, payload)
+        if payload.spare_parts_used is not None:
+            _sync_pm_spare_parts_usage(
+                db,
+                pm_code=record.aux_pm_code,
+                machine_id=record.machine_id,
+                machine_name=record.machine.MachineName if record.machine else None,
+                spare_parts_used=payload.spare_parts_used,
+                current_user=current_user,
+            )
+
+    if allow_closed_reopen or day_statuses:
+        for cd in closed_days:
+            day_statuses[cd] = "CLOSED"
+        _persist_aux_day_statuses(record, day_statuses)
 
     if not record.prepared_by:
         record.prepared_by = current_user.full_name
@@ -3327,6 +3684,27 @@ def admin_approve_close_auxiliary_pm_checksheet(
         elif embedded_revs is not None:
             record.revisions_data = _serialize_json_col(embedded_revs)
             flag_modified(record, "revisions_data")
+
+    # Record approved day(s) as CLOSED in performed_by_initials._dayStatuses while keeping open days untouched
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=None)
+    approvable_days = [
+        d
+        for d, st in day_statuses.items()
+        if st in ("PENDING_ENGINEER_REVIEW", "PENDING_ADMIN_APPROVAL", "IN_PROGRESS", "DRAFT")
+    ]
+    if not approvable_days and isinstance(existing_perf, dict):
+        approvable_days = [
+            str(int(str(k).strip()))
+            for k, v in existing_perf.items()
+            if str(k).strip().isdigit()
+            and str(v or "").strip()
+            and day_statuses.get(str(int(str(k).strip()))) != "CLOSED"
+        ]
+    if approvable_days:
+        for d in approvable_days:
+            day_statuses[d] = "CLOSED"
+        _persist_aux_day_statuses(record, day_statuses)
 
     record.status = "CLOSED"
     record.updated_at = func.sysdatetime()
@@ -3903,6 +4281,15 @@ def fill_pm_checksheet(
         )
 
     _apply_pm_fill_payload(db, record, payload)
+    if payload.spare_parts_used is not None:
+        _sync_pm_spare_parts_usage(
+            db,
+            pm_code=record.pm_code,
+            machine_id=record.machine_id,
+            machine_name=record.machine.MachineName if record.machine else None,
+            spare_parts_used=payload.spare_parts_used,
+            current_user=current_user,
+        )
     record.submitted_by_user_id = current_user.user_id
     record.status = "IN_PROGRESS"
     record.updated_at = func.sysdatetime()
@@ -3949,6 +4336,15 @@ def submit_pm_checksheet(
 
     if payload is not None:
         _apply_pm_fill_payload(db, record, payload)
+        if payload.spare_parts_used is not None:
+            _sync_pm_spare_parts_usage(
+                db,
+                pm_code=record.pm_code,
+                machine_id=record.machine_id,
+                machine_name=record.machine.MachineName if record.machine else None,
+                spare_parts_used=payload.spare_parts_used,
+                current_user=current_user,
+            )
 
     if not record.inspected_by:
         record.inspected_by = current_user.full_name

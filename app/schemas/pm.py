@@ -575,6 +575,30 @@ class PMScheduleUpdate(BaseModel):
         return _clean_text(value, max_length=100)
 
 
+class PMSparePartUsedIn(BaseModel):
+    PartId: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("PartId", "part_id", "partId", "spare_part_id", "sparePartId"),
+    )
+    quantity_used: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices("quantity_used", "quantityUsed", "quantity", "qty"),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+
+class PMSparePartUsedOut(BaseModel):
+    PartId: int
+    part_id: int
+    part_name: str
+    part_code: Optional[str] = None
+    quantity_used: int
+    uom: Optional[str] = None
+
+
 class PMFillSubmitRequest(BaseModel):
     """Stage 1 — Technician fills PM items, nozzle centering (CP 22), leveling (CP 31), timing & submits."""
 
@@ -619,6 +643,10 @@ class PMFillSubmitRequest(BaseModel):
     items: Optional[list[PMCheckItemIn]] = Field(
         default=None,
         validation_alias=AliasChoices("items", "check_items", "checkItems", "checklistItems"),
+    )
+    spare_parts_used: Optional[list[PMSparePartUsedIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("spare_parts_used", "sparePartsUsed"),
     )
     technician_remarks: Optional[str] = Field(
         default=None,
@@ -867,6 +895,7 @@ class PMOut(BaseModel):
 
     # Normalized Child Table (PMCheckItems)
     items: list[PMCheckItemOut] = Field(default_factory=list)
+    spare_parts_used: list[PMSparePartUsedOut] = Field(default_factory=list)
 
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -1200,6 +1229,10 @@ class DailyPMFillSubmitRequest(BaseModel):
         max_length=150,
         validation_alias=AliasChoices("approved_by", "approvedBy"),
     )
+    spare_parts_used: Optional[list[PMSparePartUsedIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("spare_parts_used", "sparePartsUsed"),
+    )
     technician_remarks: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("technician_remarks", "technicianRemarks", "remarks", "notes"),
@@ -1353,6 +1386,7 @@ class DailyPMOut(BaseModel):
     closed_at: Optional[datetime] = None
     admin_remarks: Optional[str] = None
     rejection_reason: Optional[str] = None
+    spare_parts_used: list[PMSparePartUsedOut] = Field(default_factory=list)
 
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -1840,6 +1874,10 @@ class AuxiliaryPMFillSubmitRequest(BaseModel):
         max_length=150,
         validation_alias=AliasChoices("approved_by", "approvedBy"),
     )
+    spare_parts_used: Optional[list[PMSparePartUsedIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("spare_parts_used", "sparePartsUsed"),
+    )
     technician_remarks: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("technician_remarks", "technicianRemarks", "remarks", "notes"),
@@ -2025,6 +2063,7 @@ class AuxiliaryPMOut(BaseModel):
     # Child Tables
     checkpoints: list[AuxiliaryPMCheckPointOut] = Field(default_factory=list)
     observations: list[AuxiliaryPMObservationOut] = Field(default_factory=list)
+    spare_parts_used: list[PMSparePartUsedOut] = Field(default_factory=list)
 
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
