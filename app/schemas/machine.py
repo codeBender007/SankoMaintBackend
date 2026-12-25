@@ -509,7 +509,7 @@ class SubMachineUpdate(BaseModel):
 
 class SubMachineOut(BaseModel):
     SubMachineId: int
-    MachineId: int
+    MachineId: Optional[int] = None
     SubCategory: str
     Sno: Optional[int] = None
     MachineName: str
