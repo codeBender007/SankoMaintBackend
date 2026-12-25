@@ -214,6 +214,238 @@ def _require_pm_stage1_technician(
     )
 
 
+def _require_pm_creator_or_stage1_technician(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    """Allow Admin/Engineer to create schedules, or Technician to initialize a missing recurring cycle for an existing schedule."""
+    if _is_admin(current_user):
+        return current_user
+    if _is_maintenance_engineer(current_user) and _has_any_permission(
+        db, current_user, ("pm.schedule", "pm.edit_schedule")
+    ):
+        return current_user
+    if _is_technician(current_user) and _has_any_permission(
+        db, current_user, ("pm.fill_checklist", "pm.submit_checklist")
+    ):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only Admin or Maintenance Engineer can create or modify Preventive Maintenance schedules.",
+    )
+
+
+def _is_pm_schedule_creator(db: Session, current_user: User) -> bool:
+    if _is_admin(current_user):
+        return True
+    return _is_maintenance_engineer(current_user) and _has_any_permission(
+        db, current_user, ("pm.schedule", "pm.edit_schedule")
+    )
+
+
+def _f06_period_key(occ_date: Optional[date], frequency: str) -> str:
+    if occ_date is None:
+        return ""
+    fk = str(frequency or "").strip().lower()
+    if fk in ("q", "quarterly"):
+        return f"{occ_date.year}-Q{(occ_date.month - 1) // 3 + 1}"
+    if fk in ("h", "half-yearly", "half yearly", "half_yearly"):
+        return f"{occ_date.year}-H{1 if occ_date.month <= 6 else 2}"
+    if fk in ("y", "yearly"):
+        return str(occ_date.year)
+    return occ_date.strftime("%Y-%m")
+
+
+def _next_month_year_str(month_year: str) -> Optional[str]:
+    parts = str(month_year or "").strip().split("-")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    base = date(int(parts[0]), int(parts[1]), 1)
+    return _add_months_clamped(base, 1).strftime("%Y-%m")
+
+
+def _next_f06_cycle_date(occ_date: Optional[date], frequency: str) -> Optional[date]:
+    if occ_date is None:
+        return None
+    fk = str(frequency or "").strip().lower()
+    if fk in ("q", "quarterly"):
+        return _add_months_clamped(occ_date, 3)
+    if fk in ("h", "half-yearly", "half yearly", "half_yearly"):
+        return _add_months_clamped(occ_date, 6)
+    if fk in ("y", "yearly"):
+        return _add_months_clamped(occ_date, 12)
+    if fk in ("m", "monthly"):
+        return _add_months_clamped(occ_date, 1)
+    return None
+
+
+def _ensure_next_daily_pm_cycle(
+    db: Session, record: DailyPMCheckSheet, actor_user_id: int
+) -> Optional[DailyPMCheckSheet]:
+    """Idempotently auto-create next month's blank Daily/Weekly/Monthly (STD/MNT/F04) checksheet."""
+    next_my = _next_month_year_str(record.month_year)
+    if not next_my:
+        return None
+    existing = (
+        db.query(DailyPMCheckSheet)
+        .filter(
+            DailyPMCheckSheet.machine_id == record.machine_id,
+            DailyPMCheckSheet.sub_machine_id == record.sub_machine_id,
+            DailyPMCheckSheet.frequency == record.frequency,
+            DailyPMCheckSheet.month_year == next_my,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+
+    year_val = int(next_my.split("-", 1)[0])
+    next_seq = _get_max_daily_pm_seq_for_year(db, year_val) + 1
+    next_rec = DailyPMCheckSheet(
+        pm_code=f"DPM-{year_val}-{next_seq:03d}",
+        doc_no=record.doc_no,
+        rev_no=record.rev_no,
+        rev_date=record.rev_date,
+        machine_id=record.machine_id,
+        sub_machine_id=record.sub_machine_id,
+        month_year=next_my,
+        frequency=record.frequency,
+        entries_data=_serialize_json_col({"startDate": f"{next_my}-01"}),
+        observations_data=None,
+        prepared_by=None,
+        approved_by=None,
+        assigned_technician_id=record.assigned_technician_id,
+        assigned_engineer_id=record.assigned_engineer_id,
+        status="OPEN",
+        created_by_user_id=actor_user_id,
+    )
+    db.add(next_rec)
+    db.flush()
+    return next_rec
+
+
+def _ensure_next_auxiliary_pm_cycle(
+    db: Session, record: AuxiliaryPMCheckSheet, actor_user_id: int
+) -> Optional[AuxiliaryPMCheckSheet]:
+    """Idempotently auto-create next month's blank Auxiliary (STD/MNT/F04) checksheet."""
+    next_my = _next_month_year_str(record.month_year)
+    if not next_my:
+        return None
+    existing = (
+        db.query(AuxiliaryPMCheckSheet)
+        .filter(
+            AuxiliaryPMCheckSheet.machine_id == record.machine_id,
+            AuxiliaryPMCheckSheet.sub_machine_id == record.sub_machine_id,
+            AuxiliaryPMCheckSheet.auxiliary_type == record.auxiliary_type,
+            AuxiliaryPMCheckSheet.frequency == record.frequency,
+            AuxiliaryPMCheckSheet.month_year == next_my,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+
+    tpl = AUXILIARY_PM_TEMPLATES.get(record.auxiliary_type)
+    year_val = int(next_my.split("-", 1)[0])
+    next_seq = _get_max_aux_pm_seq_for_year(db, year_val) + 1
+    next_rec = AuxiliaryPMCheckSheet(
+        aux_pm_code=f"APM-{year_val}-{next_seq:03d}",
+        auxiliary_type=record.auxiliary_type,
+        equipment_name=record.equipment_name,
+        doc_no=record.doc_no,
+        rev_no=record.rev_no,
+        rev_date=record.rev_date,
+        machine_id=record.machine_id,
+        sub_machine_id=record.sub_machine_id,
+        month_year=next_my,
+        frequency=record.frequency,
+        prepared_by=None,
+        approved_by=None,
+        performed_by_initials=_serialize_json_col({"_startDate": f"{next_my}-01"}),
+        verified_by_initials=None,
+        revisions_data=None,
+        assigned_technician_id=record.assigned_technician_id,
+        assigned_engineer_id=record.assigned_engineer_id,
+        status="OPEN",
+        created_by_user_id=actor_user_id,
+    )
+    db.add(next_rec)
+    db.flush()
+    if tpl and tpl.get("checkpoints"):
+        _seed_auxiliary_pm_checkpoints(db, next_rec, tpl["checkpoints"])
+    return next_rec
+
+
+def _ensure_next_f06_pm_cycle(
+    db: Session, record: PMCheckSheet, actor_user_id: int
+) -> Optional[PMCheckSheet]:
+    """Idempotently auto-create the next cycle's blank Quarterly/Half-Yearly/Yearly (STD/MNT/F06) checksheet."""
+    next_date = _next_f06_cycle_date(record.date_of_insp, record.frequency)
+    if next_date is None:
+        return None
+    target_period = _f06_period_key(next_date, record.frequency)
+
+    # Detect HRTC-only virtual auxiliary when sub_machine_id is None
+    record_items = list(getattr(record, "items", None) or [])
+    is_hrtc_only = (
+        record.sub_machine_id is None
+        and len(record_items) > 0
+        and all(str(getattr(it, "area", "") or "").strip().upper() == "HRTC" for it in record_items)
+    )
+
+    candidates = (
+        db.query(PMCheckSheet)
+        .filter(
+            PMCheckSheet.machine_id == record.machine_id,
+            PMCheckSheet.sub_machine_id == record.sub_machine_id,
+            PMCheckSheet.frequency == record.frequency,
+        )
+        .all()
+    )
+    for cand in candidates:
+        if _f06_period_key(cand.date_of_insp, cand.frequency) == target_period:
+            cand_items = list(getattr(cand, "items", None) or [])
+            cand_is_hrtc = (
+                cand.sub_machine_id is None
+                and len(cand_items) > 0
+                and all(str(getattr(it, "area", "") or "").strip().upper() == "HRTC" for it in cand_items)
+            )
+            if cand_is_hrtc == is_hrtc_only:
+                return cand
+
+    target_area: Optional[str] = None
+    if record.sub_machine_id is not None and getattr(record, "sub_machine", None) is not None:
+        target_area = resolve_f06_area_from_sub_machine(record.sub_machine)
+    elif is_hrtc_only:
+        target_area = "HRTC"
+
+    year_val = next_date.year
+    next_seq = _get_max_pm_seq_for_year(db, year_val) + 1
+    next_rec = PMCheckSheet(
+        pm_code=f"PM-{year_val}-{next_seq:03d}",
+        doc_no=record.doc_no,
+        rev_no=record.rev_no,
+        rev_date=record.rev_date,
+        machine_id=record.machine_id,
+        sub_machine_id=record.sub_machine_id,
+        model=record.model,
+        date_of_insp=next_date,
+        inspected_by=None,
+        start_time=record.start_time,
+        end_time=None,
+        frequency=record.frequency,
+        month_code=_MONTH_CODES[next_date.month - 1],
+        assigned_technician_id=record.assigned_technician_id,
+        assigned_engineer_id=record.assigned_engineer_id,
+        status="OPEN",
+        created_by_user_id=actor_user_id,
+    )
+    db.add(next_rec)
+    db.flush()
+    _seed_f06_pm_items(db, next_rec, record.frequency, target_area=target_area)
+    return next_rec
+
+
 def _require_pm_stage2_engineer(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -1146,13 +1378,49 @@ def get_daily_pm_checkpoints(
 def create_daily_pm_checksheet(
     payload: DailyPMCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_require_pm_creator),
+    current_user: User = Depends(_require_pm_creator_or_stage1_technician),
 ) -> DailyPMMutationResponse:
     machine, sub_machine = _validate_machine_and_sub_machine(
         db, payload.machine_id, payload.sub_machine_id
     )
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    # Technician safety net: only allowed to initialize a missing cycle when a prior schedule already exists
+    if not _is_pm_schedule_creator(db, current_user):
+        parent_exists = (
+            db.query(DailyPMCheckSheet)
+            .filter(
+                DailyPMCheckSheet.machine_id == machine.MachineId,
+                DailyPMCheckSheet.sub_machine_id == (sub_machine.SubMachineId if sub_machine else None),
+                DailyPMCheckSheet.frequency == payload.frequency,
+            )
+            .first()
+        )
+        if parent_exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Admin or Maintenance Engineer can create a new Preventive Maintenance schedule.",
+            )
+        target_my = payload.month_year or (payload.start_date.strftime("%Y-%m") if payload.start_date else None)
+        if target_my:
+            existing_cycle = (
+                db.query(DailyPMCheckSheet)
+                .filter(
+                    DailyPMCheckSheet.machine_id == machine.MachineId,
+                    DailyPMCheckSheet.sub_machine_id == (sub_machine.SubMachineId if sub_machine else None),
+                    DailyPMCheckSheet.frequency == payload.frequency,
+                    DailyPMCheckSheet.month_year == target_my,
+                )
+                .first()
+            )
+            if existing_cycle is not None:
+                loaded_existing = _get_daily_pm_or_404(db, str(existing_cycle.daily_pm_id))
+                return DailyPMMutationResponse(
+                    success=True,
+                    message=f"Daily PM checksheet '{loaded_existing.pm_code}' already exists for {target_my}.",
+                    daily_pm=_serialize_daily_pm(loaded_existing, scheduled_date=payload.start_date),
+                )
 
     if payload.start_date is not None and payload.end_date is not None:
         scheduled_dates = _generate_scheduled_dates(
@@ -1899,6 +2167,7 @@ def admin_approve_close_daily_pm_checksheet(
             flag_modified(record, "entries_data")
     record.status = "CLOSED"
     record.updated_at = func.sysdatetime()
+    _ensure_next_daily_pm_cycle(db, record, current_user.user_id)
     db.commit()
 
     loaded = _get_daily_pm_or_404(db, str(record.daily_pm_id))
@@ -2399,13 +2668,51 @@ def get_auxiliary_pm_checkpoints(
 def create_auxiliary_pm_checksheet(
     payload: AuxiliaryPMCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_require_pm_creator),
+    current_user: User = Depends(_require_pm_creator_or_stage1_technician),
 ) -> AuxiliaryPMMutationResponse:
     machine, sub_machine = _validate_machine_and_sub_machine(
         db, payload.machine_id, payload.sub_machine_id
     )
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    # Technician safety net: only allowed to initialize a missing cycle when a prior schedule already exists
+    if not _is_pm_schedule_creator(db, current_user):
+        parent_exists = (
+            db.query(AuxiliaryPMCheckSheet)
+            .filter(
+                AuxiliaryPMCheckSheet.machine_id == machine.MachineId,
+                AuxiliaryPMCheckSheet.sub_machine_id == (sub_machine.SubMachineId if sub_machine else None),
+                AuxiliaryPMCheckSheet.auxiliary_type == payload.auxiliary_type,
+                AuxiliaryPMCheckSheet.frequency == payload.frequency,
+            )
+            .first()
+        )
+        if parent_exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Admin or Maintenance Engineer can create a new Preventive Maintenance schedule.",
+            )
+        target_my = payload.month_year or (payload.start_date.strftime("%Y-%m") if payload.start_date else None)
+        if target_my:
+            existing_cycle = (
+                db.query(AuxiliaryPMCheckSheet)
+                .filter(
+                    AuxiliaryPMCheckSheet.machine_id == machine.MachineId,
+                    AuxiliaryPMCheckSheet.sub_machine_id == (sub_machine.SubMachineId if sub_machine else None),
+                    AuxiliaryPMCheckSheet.auxiliary_type == payload.auxiliary_type,
+                    AuxiliaryPMCheckSheet.frequency == payload.frequency,
+                    AuxiliaryPMCheckSheet.month_year == target_my,
+                )
+                .first()
+            )
+            if existing_cycle is not None:
+                loaded_existing = _get_auxiliary_pm_or_404(db, str(existing_cycle.aux_pm_id))
+                return AuxiliaryPMMutationResponse(
+                    success=True,
+                    message=f"Auxiliary PM checksheet '{loaded_existing.aux_pm_code}' already exists for {target_my}.",
+                    auxiliary_pm=_serialize_auxiliary_pm(loaded_existing, scheduled_date=payload.start_date),
+                )
 
     tpl = AUXILIARY_PM_TEMPLATES[payload.auxiliary_type]
     equipment_name = payload.equipment_name or tpl["equipment_name"]
@@ -3023,6 +3330,7 @@ def admin_approve_close_auxiliary_pm_checksheet(
 
     record.status = "CLOSED"
     record.updated_at = func.sysdatetime()
+    _ensure_next_auxiliary_pm_cycle(db, record, current_user.user_id)
     db.commit()
 
     loaded = _get_auxiliary_pm_or_404(db, str(record.aux_pm_id))
@@ -3159,7 +3467,7 @@ def get_pm_checkpoints(
 def create_pm_checksheet(
     payload: PMCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_require_pm_creator),
+    current_user: User = Depends(_require_pm_creator_or_stage1_technician),
 ) -> PMMutationResponse:
     machine, sub_machine = _validate_machine_and_sub_machine(
         db,
@@ -3169,6 +3477,34 @@ def create_pm_checksheet(
     )
     _validate_optional_user(db, payload.assigned_technician_id, "Assigned technician")
     _validate_optional_user(db, payload.assigned_engineer_id, "Assigned engineer")
+
+    # Technician safety net: only allowed to initialize a missing cycle when a prior schedule already exists
+    if not _is_pm_schedule_creator(db, current_user):
+        parent_candidates = (
+            db.query(PMCheckSheet)
+            .filter(
+                PMCheckSheet.machine_id == machine.MachineId,
+                PMCheckSheet.sub_machine_id == (sub_machine.SubMachineId if sub_machine else None),
+                PMCheckSheet.frequency == payload.frequency,
+            )
+            .all()
+        )
+        if not parent_candidates:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Admin or Maintenance Engineer can create a new Preventive Maintenance schedule.",
+            )
+        target_occ_date = payload.date_of_insp or payload.start_date
+        target_period = _f06_period_key(target_occ_date, payload.frequency)
+        if target_period:
+            for cand in parent_candidates:
+                if _f06_period_key(cand.date_of_insp, cand.frequency) == target_period:
+                    loaded_existing = _get_pm_or_404(db, str(cand.pm_id))
+                    return PMMutationResponse(
+                        success=True,
+                        message=f"PM checksheet '{loaded_existing.pm_code}' already exists for {target_period}.",
+                        pm=_serialize_pm(loaded_existing),
+                    )
 
     target_area: Optional[str] = None
     if sub_machine is not None:
@@ -3759,6 +4095,7 @@ def admin_approve_close_pm_checksheet(
             record.admin_remarks = payload.admin_remarks
     record.status = "CLOSED"
     record.updated_at = func.sysdatetime()
+    _ensure_next_f06_pm_cycle(db, record, current_user.user_id)
     db.commit()
 
     loaded = _get_pm_or_404(db, str(record.pm_id))
