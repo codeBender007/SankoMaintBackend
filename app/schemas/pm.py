@@ -1276,6 +1276,12 @@ class DailyPMEngineerReviewRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
     )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -1295,6 +1301,12 @@ class DailyPMRejectRequest(PMRejectRequest):
     revisions: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
+    )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
     )
 
 
@@ -1317,6 +1329,12 @@ class DailyPMAdminApproveRequest(BaseModel):
     revisions: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("revisions", "revision_history", "revisionHistory"),
+    )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
     )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -1921,6 +1939,12 @@ class AuxiliaryPMEngineerReviewRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("verified_by_initials", "verifiedByInitials", "verifiedBy"),
     )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
+    )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
@@ -1940,6 +1964,12 @@ class AuxiliaryPMRejectRequest(PMRejectRequest):
     revisions_data: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
     )
 
 
@@ -1962,6 +1992,12 @@ class AuxiliaryPMAdminApproveRequest(BaseModel):
     revisions_data: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("revisions_data", "revisionsData", "revisions", "revision_history", "revisionHistory"),
+    )
+    active_day: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("active_day", "activeDay", "day_key", "dayKey"),
     )
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")

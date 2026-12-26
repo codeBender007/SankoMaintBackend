@@ -1122,6 +1122,46 @@ def _extract_day_statuses(
     return statuses
 
 
+def _derive_multi_day_sheet_status(day_statuses: dict[str, str], default_status: str) -> str:
+    """Derive summary sheet status from per-day statuses without masking other pending days."""
+    vals = {str(v or "").strip().upper() for v in (day_statuses or {}).values() if str(v or "").strip()}
+    if not vals:
+        return default_status
+    if "PENDING_ENGINEER_REVIEW" in vals:
+        return "PENDING_ENGINEER_REVIEW"
+    if "PENDING_ADMIN_APPROVAL" in vals:
+        return "PENDING_ADMIN_APPROVAL"
+    if "REJECTED" in vals:
+        return "REJECTED"
+    if "IN_PROGRESS" in vals or "DRAFT" in vals:
+        return "IN_PROGRESS"
+    if "CLOSED" in vals:
+        return "CLOSED"
+    return default_status
+
+
+def _resolve_requested_day_key(
+    payload: Any,
+    day_statuses: dict[str, str],
+    expected_status: str,
+    active_day_hint: Any = None,
+) -> Optional[str]:
+    """Resolve the single dayKey targeted by a multi-day review/reject/approve action."""
+    raw_req = getattr(payload, "active_day", None) if payload is not None else None
+    if raw_req is not None and str(raw_req).strip().isdigit():
+        return str(int(str(raw_req).strip()))
+    if active_day_hint is not None and str(active_day_hint).strip().isdigit():
+        hint_key = str(int(str(active_day_hint).strip()))
+        if day_statuses.get(hint_key) == expected_status:
+            return hint_key
+    matching = [d for d, st in day_statuses.items() if st == expected_status and str(d).isdigit()]
+    if matching:
+        return max(matching, key=int)
+    if active_day_hint is not None and str(active_day_hint).strip().isdigit():
+        return str(int(str(active_day_hint).strip()))
+    return None
+
+
 def _detect_target_days_from_payload(
     existing_entries: Any,
     incoming_entries: Any,
@@ -2047,7 +2087,35 @@ def engineer_review_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage2_engineer),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status != "PENDING_ENGINEER_REVIEW":
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    target_day = (
+        _resolve_requested_day_key(
+            payload,
+            day_statuses,
+            "PENDING_ENGINEER_REVIEW",
+            existing_entries.get("activeDay") or existing_entries.get("active_day"),
+        )
+        if is_multi_day
+        else None
+    )
+
+    if is_multi_day and target_day is not None:
+        day_st = day_statuses.get(target_day)
+        can_review_day = (
+            day_st == "PENDING_ENGINEER_REVIEW"
+            or (day_st is None and record.status == "PENDING_ENGINEER_REVIEW")
+        )
+        if not can_review_day:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {target_day} of Daily PM checksheet '{record.pm_code}' is currently "
+                    f"'{day_st or record.status}'. Stage 2 review requires 'PENDING_ENGINEER_REVIEW'."
+                ),
+            )
+    elif record.status != "PENDING_ENGINEER_REVIEW":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -2056,29 +2124,22 @@ def engineer_review_daily_pm_checksheet(
             ),
         )
 
-    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
-    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
-    pending_days = [d for d, st in day_statuses.items() if st == "PENDING_ENGINEER_REVIEW"]
-    if not pending_days:
-        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
-        if active_day is not None and str(active_day).strip().isdigit():
-            pending_days = [str(int(str(active_day).strip()))]
     eng_initials = _get_user_initials(current_user.full_name)
-    if pending_days:
+    if is_multi_day and target_day is not None:
         verified_map = (
             dict(existing_entries.get("verifiedBy"))
             if isinstance(existing_entries.get("verifiedBy"), dict)
             else {}
         )
-        for d in pending_days:
-            day_statuses[d] = "PENDING_ADMIN_APPROVAL"
-            if eng_initials:
-                verified_map[d] = eng_initials
+        day_statuses[target_day] = "PENDING_ADMIN_APPROVAL"
+        if eng_initials:
+            verified_map[target_day] = eng_initials
         existing_entries["dayStatuses"] = day_statuses
         if verified_map:
             existing_entries["verifiedBy"] = verified_map
             existing_entries["verified_by_initials"] = verified_map
         record.entries_data = _serialize_json_col(existing_entries)
+        flag_modified(record, "entries_data")
 
     record.reviewed_by_user_id = current_user.user_id
     record.reviewed_at = datetime.now().replace(microsecond=0)
@@ -2108,7 +2169,11 @@ def engineer_review_daily_pm_checksheet(
             existing_entries["verified_by_initials"] = verified_map
             record.entries_data = _serialize_json_col(existing_entries)
             flag_modified(record, "entries_data")
-    record.status = "PENDING_ADMIN_APPROVAL"
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "PENDING_ADMIN_APPROVAL")
+        if is_multi_day
+        else "PENDING_ADMIN_APPROVAL"
+    )
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -2149,9 +2214,37 @@ def reject_daily_pm_checksheet(
     reason = payload.rejection_reason if payload is not None else None
     extracted_obs: Optional[list[Any]] = None
     extracted_revs: Optional[list[Any]] = None
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    target_reject_status = "PENDING_ADMIN_APPROVAL" if _is_admin(current_user) else "PENDING_ENGINEER_REVIEW"
+    target_day = (
+        _resolve_requested_day_key(
+            payload,
+            day_statuses,
+            target_reject_status,
+            existing_entries.get("activeDay") or existing_entries.get("active_day"),
+        )
+        if is_multi_day
+        else None
+    )
 
     if _is_admin(current_user):
-        if record.status != "PENDING_ADMIN_APPROVAL":
+        if is_multi_day and target_day is not None:
+            day_st = day_statuses.get(target_day)
+            can_reject_day = (
+                day_st == "PENDING_ADMIN_APPROVAL"
+                or (day_st is None and record.status == "PENDING_ADMIN_APPROVAL")
+            )
+            if not can_reject_day:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Day {target_day} of Daily PM checksheet '{record.pm_code}' is currently "
+                        f"'{day_st or record.status}'. Admin can only reject days in 'PENDING_ADMIN_APPROVAL' status."
+                    ),
+                )
+        elif record.status != "PENDING_ADMIN_APPROVAL":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -2161,21 +2254,35 @@ def reject_daily_pm_checksheet(
             )
         clean_reason, extracted_obs, extracted_revs = _strip_embedded_obs_from_admin_remarks(reason)
         final_reason = clean_reason or "Rejected by Admin."
-        record.status = "REJECTED"
         record.admin_remarks = final_reason
         if record.engineer_remarks:
             clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
             record.engineer_remarks = clean_eng
-        record.reviewed_by_user_id = None
-        record.reviewed_at = None
-        record.approved_by = None
-        record.approved_by_user_id = None
-        record.approved_at = None
-        record.closed_by_user_id = None
-        record.closed_at = None
+        if not is_multi_day:
+            record.reviewed_by_user_id = None
+            record.reviewed_at = None
+            record.approved_by = None
+            record.approved_by_user_id = None
+            record.approved_at = None
+            record.closed_by_user_id = None
+            record.closed_at = None
         rejected_by_label = "Admin"
     else:
-        if record.status != "PENDING_ENGINEER_REVIEW":
+        if is_multi_day and target_day is not None:
+            day_st = day_statuses.get(target_day)
+            can_reject_day = (
+                day_st == "PENDING_ENGINEER_REVIEW"
+                or (day_st is None and record.status == "PENDING_ENGINEER_REVIEW")
+            )
+            if not can_reject_day:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Day {target_day} of Daily PM checksheet '{record.pm_code}' is currently "
+                        f"'{day_st or record.status}'. Engineer can only reject days in 'PENDING_ENGINEER_REVIEW' status."
+                    ),
+                )
+        elif record.status != "PENDING_ENGINEER_REVIEW":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -2185,7 +2292,6 @@ def reject_daily_pm_checksheet(
             )
         clean_reason, extracted_obs = _strip_embedded_obs_from_engineer_remarks(reason)
         final_reason = clean_reason or "Rejected by Maintenance Engineer."
-        record.status = "REJECTED"
         record.reviewed_by_user_id = current_user.user_id
         record.reviewed_at = now_dt
         record.engineer_remarks = final_reason
@@ -2199,7 +2305,6 @@ def reject_daily_pm_checksheet(
         record.observations_data = _serialize_json_col(extracted_obs)
         flag_modified(record, "observations_data")
 
-    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
     if payload is not None and "revisions" in payload.model_fields_set and payload.revisions is not None:
         existing_entries = _merge_revisions_into_entries(existing_entries, payload.revisions)
         record.entries_data = _serialize_json_col(existing_entries)
@@ -2208,34 +2313,19 @@ def reject_daily_pm_checksheet(
         existing_entries = _merge_revisions_into_entries(existing_entries, extracted_revs)
         record.entries_data = _serialize_json_col(existing_entries)
         flag_modified(record, "entries_data")
-    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
-    target_reject_status = "PENDING_ADMIN_APPROVAL" if _is_admin(current_user) else "PENDING_ENGINEER_REVIEW"
-    rejected_days = [d for d, st in day_statuses.items() if st == target_reject_status]
-    if not rejected_days:
-        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
-        if active_day is not None and str(active_day).strip().isdigit():
-            day_str = str(int(str(active_day).strip()))
-            if day_statuses.get(day_str) != "CLOSED":
-                rejected_days = [day_str]
-    if not rejected_days:
-        performed = existing_entries.get("performedBy") or existing_entries.get("performed_by_initials") or {}
-        if isinstance(performed, dict):
-            non_closed = [
-                str(int(str(k).strip()))
-                for k, v in performed.items()
-                if str(k).strip().isdigit()
-                and str(v or "").strip()
-                and day_statuses.get(str(int(str(k).strip()))) != "CLOSED"
-            ]
-            if non_closed:
-                rejected_days = [max(non_closed, key=int)]
-    if rejected_days:
-        for d in rejected_days:
-            day_statuses[d] = "REJECTED"
-        existing_entries["dayStatuses"] = day_statuses
-        existing_entries["activeDay"] = int(max(rejected_days, key=int))
-        record.entries_data = _serialize_json_col(existing_entries)
 
+    if is_multi_day and target_day is not None and day_statuses.get(target_day) != "CLOSED":
+        day_statuses[target_day] = "REJECTED"
+        existing_entries["dayStatuses"] = day_statuses
+        existing_entries["activeDay"] = int(target_day)
+        record.entries_data = _serialize_json_col(existing_entries)
+        flag_modified(record, "entries_data")
+
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "REJECTED")
+        if is_multi_day
+        else "REJECTED"
+    )
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -2287,7 +2377,35 @@ def admin_approve_close_daily_pm_checksheet(
     current_user: User = Depends(_require_pm_stage3_admin),
 ) -> DailyPMMutationResponse:
     record = _get_daily_pm_or_404(db, daily_pm_identifier)
-    if record.status != "PENDING_ADMIN_APPROVAL":
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
+    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
+    target_day = (
+        _resolve_requested_day_key(
+            payload,
+            day_statuses,
+            "PENDING_ADMIN_APPROVAL",
+            existing_entries.get("activeDay") or existing_entries.get("active_day"),
+        )
+        if is_multi_day
+        else None
+    )
+
+    if is_multi_day and target_day is not None:
+        day_st = day_statuses.get(target_day)
+        can_approve_day = (
+            day_st == "PENDING_ADMIN_APPROVAL"
+            or (day_st is None and record.status == "PENDING_ADMIN_APPROVAL")
+        )
+        if not can_approve_day:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {target_day} of Daily PM checksheet '{record.pm_code}' is currently "
+                    f"'{day_st or record.status}'. Stage 3 approval requires 'PENDING_ADMIN_APPROVAL'."
+                ),
+            )
+    elif record.status != "PENDING_ADMIN_APPROVAL":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -2297,29 +2415,11 @@ def admin_approve_close_daily_pm_checksheet(
             ),
         )
 
-    existing_entries = _ensure_entries_dict(_deserialize_json_col(record.entries_data))
-    day_statuses = _extract_day_statuses(existing_entries, sheet_status=record.status)
-    approvable_days = [
-        d for d, st in day_statuses.items()
-        if st in {"PENDING_ADMIN_APPROVAL", "PENDING_ENGINEER_REVIEW", "IN_PROGRESS", "DRAFT"}
-    ]
-    if not approvable_days:
-        active_day = existing_entries.get("activeDay") or existing_entries.get("active_day")
-        if active_day is not None and str(active_day).strip().isdigit():
-            approvable_days = [str(int(str(active_day).strip()))]
-        else:
-            performed = existing_entries.get("performedBy") or existing_entries.get("performed_by_initials") or {}
-            if isinstance(performed, dict):
-                approvable_days = [
-                    str(int(str(k).strip()))
-                    for k, v in performed.items()
-                    if str(k).strip().isdigit() and str(v or "").strip()
-                ]
-    if approvable_days:
-        for d in approvable_days:
-            day_statuses[d] = "CLOSED"
+    if is_multi_day and target_day is not None:
+        day_statuses[target_day] = "CLOSED"
         existing_entries["dayStatuses"] = day_statuses
         record.entries_data = _serialize_json_col(existing_entries)
+        flag_modified(record, "entries_data")
 
     now_dt = datetime.now().replace(microsecond=0)
     record.approved_by_user_id = current_user.user_id
@@ -2359,7 +2459,11 @@ def admin_approve_close_daily_pm_checksheet(
             existing_entries = _merge_revisions_into_entries(existing_entries, payload.revisions)
             record.entries_data = _serialize_json_col(existing_entries)
             flag_modified(record, "entries_data")
-    record.status = "CLOSED"
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "CLOSED")
+        if is_multi_day
+        else "CLOSED"
+    )
     record.updated_at = func.sysdatetime()
     _ensure_next_daily_pm_cycle(db, record, current_user.user_id)
     db.commit()
@@ -3474,7 +3578,30 @@ def engineer_review_auxiliary_pm_checksheet(
     current_user: User = Depends(_require_pm_stage2_engineer),
 ) -> AuxiliaryPMMutationResponse:
     record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
-    if record.status != "PENDING_ENGINEER_REVIEW":
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=None)
+    target_day = (
+        _resolve_requested_day_key(payload, day_statuses, "PENDING_ENGINEER_REVIEW")
+        if is_multi_day
+        else None
+    )
+
+    if is_multi_day and target_day is not None:
+        day_st = day_statuses.get(target_day)
+        can_review_day = (
+            day_st == "PENDING_ENGINEER_REVIEW"
+            or (day_st is None and record.status == "PENDING_ENGINEER_REVIEW")
+        )
+        if not can_review_day:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {target_day} of Auxiliary PM checksheet '{record.aux_pm_code}' is currently "
+                    f"'{day_st or record.status}'. Stage 2 review requires 'PENDING_ENGINEER_REVIEW'."
+                ),
+            )
+    elif record.status != "PENDING_ENGINEER_REVIEW":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -3500,7 +3627,22 @@ def engineer_review_auxiliary_pm_checksheet(
             record.verified_by_initials = _serialize_json_col(payload.verified_by_initials)
             flag_modified(record, "verified_by_initials")
 
-    record.status = "PENDING_ADMIN_APPROVAL"
+    if is_multi_day and target_day is not None:
+        day_statuses[target_day] = "PENDING_ADMIN_APPROVAL"
+        _persist_aux_day_statuses(record, day_statuses)
+        eng_initials = _get_user_initials(current_user.full_name)
+        if eng_initials:
+            ver_obj = _deserialize_json_col(record.verified_by_initials)
+            ver_map = dict(ver_obj) if isinstance(ver_obj, dict) else {}
+            ver_map[target_day] = eng_initials
+            record.verified_by_initials = _serialize_json_col(ver_map)
+            flag_modified(record, "verified_by_initials")
+
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "PENDING_ADMIN_APPROVAL")
+        if is_multi_day
+        else "PENDING_ADMIN_APPROVAL"
+    )
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -3541,9 +3683,32 @@ def reject_auxiliary_pm_checksheet(
     reason = payload.rejection_reason if payload is not None else None
     extracted_obs: Optional[list[Any]] = None
     extracted_revs: Optional[list[Any]] = None
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=None)
+    target_reject_status = "PENDING_ADMIN_APPROVAL" if _is_admin(current_user) else "PENDING_ENGINEER_REVIEW"
+    target_day = (
+        _resolve_requested_day_key(payload, day_statuses, target_reject_status)
+        if is_multi_day
+        else None
+    )
 
     if _is_admin(current_user):
-        if record.status != "PENDING_ADMIN_APPROVAL":
+        if is_multi_day and target_day is not None:
+            day_st = day_statuses.get(target_day)
+            can_reject_day = (
+                day_st == "PENDING_ADMIN_APPROVAL"
+                or (day_st is None and record.status == "PENDING_ADMIN_APPROVAL")
+            )
+            if not can_reject_day:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Day {target_day} of Auxiliary PM checksheet '{record.aux_pm_code}' is currently "
+                        f"'{day_st or record.status}'. Admin can only reject days in 'PENDING_ADMIN_APPROVAL' status."
+                    ),
+                )
+        elif record.status != "PENDING_ADMIN_APPROVAL":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -3553,21 +3718,35 @@ def reject_auxiliary_pm_checksheet(
             )
         clean_reason, extracted_obs, extracted_revs = _strip_embedded_obs_from_admin_remarks(reason)
         final_reason = clean_reason or "Rejected by Admin."
-        record.status = "REJECTED"
         record.admin_remarks = final_reason
         if record.engineer_remarks:
             clean_eng, _ = _strip_embedded_obs_from_engineer_remarks(record.engineer_remarks)
             record.engineer_remarks = clean_eng
-        record.reviewed_by_user_id = None
-        record.reviewed_at = None
-        record.approved_by = None
-        record.approved_by_user_id = None
-        record.approved_at = None
-        record.closed_by_user_id = None
-        record.closed_at = None
+        if not is_multi_day:
+            record.reviewed_by_user_id = None
+            record.reviewed_at = None
+            record.approved_by = None
+            record.approved_by_user_id = None
+            record.approved_at = None
+            record.closed_by_user_id = None
+            record.closed_at = None
         rejected_by_label = "Admin"
     else:
-        if record.status != "PENDING_ENGINEER_REVIEW":
+        if is_multi_day and target_day is not None:
+            day_st = day_statuses.get(target_day)
+            can_reject_day = (
+                day_st == "PENDING_ENGINEER_REVIEW"
+                or (day_st is None and record.status == "PENDING_ENGINEER_REVIEW")
+            )
+            if not can_reject_day:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Day {target_day} of Auxiliary PM checksheet '{record.aux_pm_code}' is currently "
+                        f"'{day_st or record.status}'. Engineer can only reject days in 'PENDING_ENGINEER_REVIEW' status."
+                    ),
+                )
+        elif record.status != "PENDING_ENGINEER_REVIEW":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -3577,7 +3756,6 @@ def reject_auxiliary_pm_checksheet(
             )
         clean_reason, extracted_obs = _strip_embedded_obs_from_engineer_remarks(reason)
         final_reason = clean_reason or "Rejected by Maintenance Engineer."
-        record.status = "REJECTED"
         record.reviewed_by_user_id = current_user.user_id
         record.reviewed_at = now_dt
         record.engineer_remarks = final_reason
@@ -3596,6 +3774,15 @@ def reject_auxiliary_pm_checksheet(
         record.revisions_data = _serialize_json_col(extracted_revs)
         flag_modified(record, "revisions_data")
 
+    if is_multi_day and target_day is not None and day_statuses.get(target_day) != "CLOSED":
+        day_statuses[target_day] = "REJECTED"
+        _persist_aux_day_statuses(record, day_statuses)
+
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "REJECTED")
+        if is_multi_day
+        else "REJECTED"
+    )
     record.updated_at = func.sysdatetime()
     db.commit()
 
@@ -3647,7 +3834,30 @@ def admin_approve_close_auxiliary_pm_checksheet(
     current_user: User = Depends(_require_pm_stage3_admin),
 ) -> AuxiliaryPMMutationResponse:
     record = _get_auxiliary_pm_or_404(db, aux_pm_identifier)
-    if record.status != "PENDING_ADMIN_APPROVAL":
+    is_multi_day = str(record.frequency or "").strip().lower() in ("daily", "weekly")
+    existing_perf = _deserialize_json_col(record.performed_by_initials)
+    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=None)
+    target_day = (
+        _resolve_requested_day_key(payload, day_statuses, "PENDING_ADMIN_APPROVAL")
+        if is_multi_day
+        else None
+    )
+
+    if is_multi_day and target_day is not None:
+        day_st = day_statuses.get(target_day)
+        can_approve_day = (
+            day_st == "PENDING_ADMIN_APPROVAL"
+            or (day_st is None and record.status == "PENDING_ADMIN_APPROVAL")
+        )
+        if not can_approve_day:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Day {target_day} of Auxiliary PM checksheet '{record.aux_pm_code}' is currently "
+                    f"'{day_st or record.status}'. Stage 3 approval requires 'PENDING_ADMIN_APPROVAL'."
+                ),
+            )
+    elif record.status != "PENDING_ADMIN_APPROVAL":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -3685,28 +3895,16 @@ def admin_approve_close_auxiliary_pm_checksheet(
             record.revisions_data = _serialize_json_col(embedded_revs)
             flag_modified(record, "revisions_data")
 
-    # Record approved day(s) as CLOSED in performed_by_initials._dayStatuses while keeping open days untouched
-    existing_perf = _deserialize_json_col(record.performed_by_initials)
-    day_statuses = _extract_aux_day_statuses(existing_perf, sheet_status=None)
-    approvable_days = [
-        d
-        for d, st in day_statuses.items()
-        if st in ("PENDING_ENGINEER_REVIEW", "PENDING_ADMIN_APPROVAL", "IN_PROGRESS", "DRAFT")
-    ]
-    if not approvable_days and isinstance(existing_perf, dict):
-        approvable_days = [
-            str(int(str(k).strip()))
-            for k, v in existing_perf.items()
-            if str(k).strip().isdigit()
-            and str(v or "").strip()
-            and day_statuses.get(str(int(str(k).strip()))) != "CLOSED"
-        ]
-    if approvable_days:
-        for d in approvable_days:
-            day_statuses[d] = "CLOSED"
+    # Mark ONLY the targeted approved day as CLOSED; never auto-close other pending/open days
+    if is_multi_day and target_day is not None:
+        day_statuses[target_day] = "CLOSED"
         _persist_aux_day_statuses(record, day_statuses)
 
-    record.status = "CLOSED"
+    record.status = (
+        _derive_multi_day_sheet_status(day_statuses, "CLOSED")
+        if is_multi_day
+        else "CLOSED"
+    )
     record.updated_at = func.sysdatetime()
     _ensure_next_auxiliary_pm_cycle(db, record, current_user.user_id)
     db.commit()
