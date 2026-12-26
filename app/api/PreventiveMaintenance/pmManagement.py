@@ -570,6 +570,24 @@ def _get_pm_spare_parts_used(db: Optional[Session], pm_code: Optional[str]) -> l
     return results
 
 
+def _resolve_month_day_occurrence_date(
+    month_year: Optional[str],
+    day_key: Optional[str],
+) -> Optional[date]:
+    if not month_year or not day_key or not str(day_key).strip().isdigit():
+        return None
+    parts = str(month_year).strip().split("-")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    y_val, m_val, d_val = int(parts[0]), int(parts[1]), int(str(day_key).strip())
+    if not (1 <= m_val <= 12):
+        return None
+    max_day = calendar.monthrange(y_val, m_val)[1]
+    if 1 <= d_val <= max_day:
+        return date(y_val, m_val, d_val)
+    return None
+
+
 def _sync_pm_spare_parts_usage(
     db: Session,
     *,
@@ -578,10 +596,12 @@ def _sync_pm_spare_parts_usage(
     machine_name: Optional[str],
     spare_parts_used: Optional[list[PMSparePartUsedIn]],
     current_user: User,
+    day_key: Optional[str] = None,
+    occurrence_date: Optional[date] = None,
 ) -> None:
     """
     Atomically sync PM spare parts usage via idempotent delta deduction/restoration.
-    - Re-saving a draft with the same quantities deducts 0 (no double-deduction).
+    - Re-saving a draft or re-submitting with the same quantities deducts 0 (no double-deduction).
     - Increasing a quantity deducts only the positive delta after validating AvailableStock.
     - Reducing or removing a part restores the delta back to AvailableStock with a RETURN transaction.
     """
@@ -619,6 +639,22 @@ def _sync_pm_spare_parts_usage(
         return
 
     now_dt = datetime.now().replace(microsecond=0)
+    txn_dt = (
+        datetime.combine(occurrence_date, now_dt.time())
+        if isinstance(occurrence_date, date)
+        else now_dt
+    )
+    clean_day_key = str(day_key).strip() if day_key is not None and str(day_key).strip() else ""
+    deduct_purpose = (
+        f"Preventive Maintenance (Day {clean_day_key})"
+        if clean_day_key
+        else "Preventive Maintenance"
+    )
+    return_purpose = (
+        f"Preventive Maintenance Adjustment (Day {clean_day_key})"
+        if clean_day_key
+        else "Preventive Maintenance Adjustment"
+    )
     for pid in all_part_ids:
         committed_qty = max(0, committed_by_part.get(pid, 0))
         requested_qty = requested_by_part.get(pid, 0)
@@ -660,8 +696,8 @@ def _sync_pm_spare_parts_usage(
                 machine_name=machine_name,
                 breakdown_id=None,
                 issued_to_reference=pm_code,
-                purpose="Preventive Maintenance",
-                transaction_date=now_dt,
+                purpose=deduct_purpose,
+                transaction_date=txn_dt,
                 updated_by_user_id=current_user.user_id,
                 updated_by_name=current_user.full_name,
             )
@@ -683,8 +719,8 @@ def _sync_pm_spare_parts_usage(
                 machine_name=machine_name,
                 breakdown_id=None,
                 issued_to_reference=pm_code,
-                purpose="Preventive Maintenance Adjustment",
-                transaction_date=now_dt,
+                purpose=return_purpose,
+                transaction_date=txn_dt,
                 updated_by_user_id=current_user.user_id,
                 updated_by_name=current_user.full_name,
             )
@@ -1941,6 +1977,7 @@ def fill_daily_pm_checksheet(
     )
 
     if payload.spare_parts_used is not None:
+        sync_day = target_days[0] if (allow_closed_reopen and target_days) else None
         _sync_pm_spare_parts_usage(
             db,
             pm_code=record.pm_code,
@@ -1948,6 +1985,8 @@ def fill_daily_pm_checksheet(
             machine_name=record.machine.MachineName if record.machine else None,
             spare_parts_used=payload.spare_parts_used,
             current_user=current_user,
+            day_key=sync_day,
+            occurrence_date=_resolve_month_day_occurrence_date(record.month_year, sync_day),
         )
 
     record.submitted_by_user_id = current_user.user_id
@@ -2036,6 +2075,7 @@ def submit_daily_pm_checksheet(
             closed_days=closed_days if allow_closed_reopen else None,
         )
         if payload.spare_parts_used is not None:
+            sync_day = target_days[0] if (allow_closed_reopen and target_days) else None
             _sync_pm_spare_parts_usage(
                 db,
                 pm_code=record.pm_code,
@@ -2043,6 +2083,8 @@ def submit_daily_pm_checksheet(
                 machine_name=record.machine.MachineName if record.machine else None,
                 spare_parts_used=payload.spare_parts_used,
                 current_user=current_user,
+                day_key=sync_day,
+                occurrence_date=_resolve_month_day_occurrence_date(record.month_year, sync_day),
             )
     elif day_statuses:
         next_entries = _ensure_entries_dict(existing_entries)
@@ -3425,6 +3467,7 @@ def fill_auxiliary_pm_checksheet(
         _persist_aux_day_statuses(record, day_statuses)
 
     if payload.spare_parts_used is not None:
+        sync_day = target_days[0] if (allow_closed_reopen and target_days) else None
         _sync_pm_spare_parts_usage(
             db,
             pm_code=record.aux_pm_code,
@@ -3432,6 +3475,8 @@ def fill_auxiliary_pm_checksheet(
             machine_name=record.machine.MachineName if record.machine else None,
             spare_parts_used=payload.spare_parts_used,
             current_user=current_user,
+            day_key=sync_day,
+            occurrence_date=_resolve_month_day_occurrence_date(record.month_year, sync_day),
         )
 
     record.submitted_by_user_id = current_user.user_id
@@ -3526,6 +3571,7 @@ def submit_auxiliary_pm_checksheet(
     if payload is not None:
         _apply_auxiliary_pm_fill_fields(db, record, payload)
         if payload.spare_parts_used is not None:
+            sync_day = target_days[0] if (allow_closed_reopen and target_days) else None
             _sync_pm_spare_parts_usage(
                 db,
                 pm_code=record.aux_pm_code,
@@ -3533,6 +3579,8 @@ def submit_auxiliary_pm_checksheet(
                 machine_name=record.machine.MachineName if record.machine else None,
                 spare_parts_used=payload.spare_parts_used,
                 current_user=current_user,
+                day_key=sync_day,
+                occurrence_date=_resolve_month_day_occurrence_date(record.month_year, sync_day),
             )
 
     if allow_closed_reopen or day_statuses:
@@ -4487,6 +4535,7 @@ def fill_pm_checksheet(
             machine_name=record.machine.MachineName if record.machine else None,
             spare_parts_used=payload.spare_parts_used,
             current_user=current_user,
+            occurrence_date=record.date_of_insp,
         )
     record.submitted_by_user_id = current_user.user_id
     record.status = "IN_PROGRESS"
@@ -4542,6 +4591,7 @@ def submit_pm_checksheet(
                 machine_name=record.machine.MachineName if record.machine else None,
                 spare_parts_used=payload.spare_parts_used,
                 current_user=current_user,
+                occurrence_date=record.date_of_insp,
             )
 
     if not record.inspected_by:

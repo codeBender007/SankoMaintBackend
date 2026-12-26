@@ -414,6 +414,7 @@ def list_spare_part_transactions(
 
     rows = (
         query.order_by(
+            SparePartTransaction.created_at.desc(),
             SparePartTransaction.transaction_date.desc(),
             SparePartTransaction.transaction_id.desc(),
         )
