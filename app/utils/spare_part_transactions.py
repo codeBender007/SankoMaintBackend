@@ -4,7 +4,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.models.spare_part import SparePartTransaction
+from app.models.machine.spare_part import SparePartTransaction
 
 _TXN_SEQ_RE = re.compile(r"(\d+)$")
 

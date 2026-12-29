@@ -4,17 +4,24 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.AssetManagement.MachineManagement.breakdownManagement import (
+from app.api.machine.AssetManagement.MachineManagement.breakdownManagement import (
     router as breakdowns_router,
 )
-from app.api.AssetManagement.MachineManagement.rcaManagement import (
+from app.api.machine.AssetManagement.MachineManagement.rcaManagement import (
     router as rca_router,
 )
-from app.api.AssetManagement.machines import router as machines_router
+from app.api.machine.AssetManagement.machines import router as machines_router
 from app.api.Auth.auth import router as auth_router
-from app.api.InventoryManagement.spareParts import router as spare_parts_router
-from app.api.MachineQR.qrCodeManagement import router as qr_router
-from app.api.PreventiveMaintenance.pmManagement import router as pm_router
+from app.api.machine.InventoryManagement.spareParts import router as spare_parts_router
+from app.api.machine.MachineQR.qrCodeManagement import router as qr_router
+from app.api.machine.PreventiveMaintenance.pmManagement import router as pm_router
+from app.api.moulds.mould_management.breakdowns import (
+    router as mould_breakdowns_router,
+)
+from app.api.moulds.mould_management.moulds_status import router as moulds_router
+from app.api.moulds.moulds_inventory.spare_parts import (
+    router as mould_spare_parts_router,
+)
 from app.api.RolesAndPermissions.roles import router as roles_router
 from app.api.UserManagement.users import router as users_router
 from app.core.config import settings
@@ -72,3 +79,8 @@ app.include_router(rca_router)
 app.include_router(spare_parts_router)
 app.include_router(pm_router)
 app.include_router(qr_router)
+# Register /api/moulds/spare-parts and /api/moulds/breakdowns (and future rca)
+# BEFORE moulds_router so static prefixes never collide with /api/moulds/{mould_id}.
+app.include_router(mould_spare_parts_router)
+app.include_router(mould_breakdowns_router)
+app.include_router(moulds_router)

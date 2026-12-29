@@ -6,7 +6,7 @@ from app.schemas.auth import (
     LogoutResponse,
     RoleSummary,
 )
-from app.schemas.breakdown import (
+from app.schemas.machine.breakdown import (
     BreakdownAdminUpdate,
     BreakdownClose,
     BreakdownCreate,
@@ -18,7 +18,7 @@ from app.schemas.breakdown import (
     BreakdownSingleResponse,
     BreakdownUserRef,
 )
-from app.schemas.machine import (
+from app.schemas.machine.machine import (
     ExcelUploadResponse,
     ExcelUploadRowIssue,
     MachineBulkDeleteRequest,
@@ -46,7 +46,7 @@ from app.schemas.machine import (
     SubMachineSingleResponse,
     SubMachineUpdate,
 )
-from app.schemas.pm import (
+from app.schemas.machine.pm import (
     AuxiliaryPMAdminApproveRequest,
     AuxiliaryPMCheckPointIn,
     AuxiliaryPMCheckPointOut,
@@ -94,7 +94,7 @@ from app.schemas.pm import (
     PMSingleResponse,
     PMUserRef,
 )
-from app.schemas.rca import (
+from app.schemas.machine.rca import (
     RCABreakdownSummary,
     RCACapaActionIn,
     RCACapaActionOut,
@@ -130,7 +130,7 @@ from app.schemas.role import (
     RoleSingleResponse,
     RoleUpdate,
 )
-from app.schemas.spare_part import (
+from app.schemas.machine.spare_part import (
     BreakdownSparePartUsedIn,
     BreakdownSparePartUsedOut,
     SparePartCreate,

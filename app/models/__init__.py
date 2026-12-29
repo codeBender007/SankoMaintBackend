@@ -1,6 +1,6 @@
-from app.models.breakdown import MachineBreakdown
-from app.models.machine import MachineList, SubMachineList
-from app.models.pm import (
+from app.models.machine.breakdown import MachineBreakdown
+from app.models.machine.machine import MachineList, SubMachineList
+from app.models.machine.pm import (
     AuxiliaryPMCheckPoint,
     AuxiliaryPMCheckSheet,
     AuxiliaryPMObservation,
@@ -8,7 +8,7 @@ from app.models.pm import (
     PMCheckItem,
     PMCheckSheet,
 )
-from app.models.rca import (
+from app.models.machine.rca import (
     MachineRCA,
     MachineRCACapaAction,
     MachineRCADocumentCheck,
@@ -16,7 +16,7 @@ from app.models.rca import (
     MachineRCARevision,
     MachineRCAWhyAnalysis,
 )
-from app.models.spare_part import (
+from app.models.machine.spare_part import (
     BreakdownSparePartUsed,
     SparePart,
     SparePartTransaction,
