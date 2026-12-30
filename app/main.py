@@ -19,6 +19,7 @@ from app.api.moulds.mould_management.breakdowns import (
     router as mould_breakdowns_router,
 )
 from app.api.moulds.mould_management.moulds_status import router as moulds_router
+from app.api.moulds.mould_management.rca import router as mould_rca_router
 from app.api.moulds.moulds_inventory.spare_parts import (
     router as mould_spare_parts_router,
 )
@@ -79,8 +80,9 @@ app.include_router(rca_router)
 app.include_router(spare_parts_router)
 app.include_router(pm_router)
 app.include_router(qr_router)
-# Register /api/moulds/spare-parts and /api/moulds/breakdowns (and future rca)
+# Register /api/moulds/spare-parts, /api/moulds/breakdowns, and /api/moulds/rca
 # BEFORE moulds_router so static prefixes never collide with /api/moulds/{mould_id}.
 app.include_router(mould_spare_parts_router)
 app.include_router(mould_breakdowns_router)
+app.include_router(mould_rca_router)
 app.include_router(moulds_router)

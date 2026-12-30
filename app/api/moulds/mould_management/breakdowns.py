@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 from typing import Optional
 import uuid
 
@@ -7,17 +8,18 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import get_current_user, require_permission
 from app.models.moulds.mould_management.breakdown import (
     MouldBreakdown,
     MouldBreakdownSparePart,
 )
 from app.models.moulds.mould_management.mould import Mould
+from app.models.moulds.mould_management.rca import MouldRCA
 from app.models.moulds.moulds_inventory.spare_part import (
     MouldSparePart,
     MouldSparePartTransaction,
 )
-from app.models.user import User
+from app.models.user import RolePermission, User
 from app.schemas.moulds.mould_management.breakdown import (
     MouldBreakdownCloseIn,
     MouldBreakdownCreate,
@@ -41,6 +43,37 @@ _require_update_repair = require_permission("breakdowns.update_repair")
 _require_close = require_permission("breakdowns.close")
 
 
+def _is_admin_user(user: User) -> bool:
+    return bool(
+        user.role
+        and (
+            (user.role.role_name or "").strip().lower() == "admin"
+            or bool(getattr(user.role, "is_protected", False))
+        )
+    )
+
+
+def _is_production_engineer(user: User) -> bool:
+    return bool(
+        user.role
+        and (user.role.role_name or "").strip().lower() == "production engineer"
+    )
+
+
+def _has_close_permission(db: Session, user: User) -> bool:
+    if _is_admin_user(user):
+        return True
+    return (
+        db.query(RolePermission.role_permission_id)
+        .filter(
+            RolePermission.role_id == user.role_id,
+            RolePermission.permission_key == "breakdowns.close",
+        )
+        .first()
+        is not None
+    )
+
+
 def _derive_part_category(available_stock: int, min_stock: int) -> str:
     return "Critical" if available_stock < min_stock else "Non-Critical"
 
@@ -53,8 +86,26 @@ def _derive_part_status(available_stock: int, min_stock: int) -> str:
     return "In Stock"
 
 
-def _generate_breakdown_code(now: datetime) -> str:
-    return f"MBD-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:5].upper()}"
+_SHORT_MBD_RE = re.compile(r"^MBD-(\d+)$", re.IGNORECASE)
+
+
+def _generate_breakdown_code(db: Session) -> str:
+    existing_codes = {
+        str(row[0]).strip().upper()
+        for row in db.query(MouldBreakdown.breakdown_code).all()
+        if row[0]
+    }
+    max_seq = 0
+    for code in existing_codes:
+        match = _SHORT_MBD_RE.match(code)
+        if match:
+            max_seq = max(max_seq, int(match.group(1)))
+    next_seq = max_seq + 1
+    candidate = f"MBD-{next_seq:03d}"
+    while candidate.upper() in existing_codes:
+        next_seq += 1
+        candidate = f"MBD-{next_seq:03d}"
+    return candidate
 
 
 def _generate_txn_code(now: datetime) -> str:
@@ -253,7 +304,7 @@ def create_mould_breakdown(
             raised_at = now
 
     record = MouldBreakdown(
-        breakdown_code=_generate_breakdown_code(now),
+        breakdown_code=_generate_breakdown_code(db),
         mould_id=mould.mould_id,
         machine_id=payload.machine_id,
         machine_name_no=payload.machine_name_no,
@@ -554,11 +605,55 @@ def _close_breakdown_impl(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Mould breakdown '{breakdown_identifier}' not found.",
         )
+
+    # Exact Maintenance parity: allow Admin / breakdowns.close, Production Engineer, or raising engineer
+    is_admin = _has_close_permission(db, current_user)
+    is_prod_engineer = _is_production_engineer(current_user)
+    is_raising_engineer = current_user.user_id == record.raised_by_user_id
+
+    if not is_admin and not is_prod_engineer and not is_raising_engineer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Only a Production Engineer (or an Admin) "
+                "can close or sign off this breakdown."
+            ),
+        )
+
     if record.status == "Closed":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Mould breakdown is already closed.",
         )
+
+    if record.handover_at is None and record.resolved_at is None and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mould breakdown must be resolved by an Engineer before sign-off.",
+        )
+
+    # 45-Minute Moulds RCA Closure Gate: Major (> 45 min) requires CLOSED RCA before final sign-off
+    is_major = bool(record.requires_rca) or (
+        record.downtime_minutes is not None
+        and record.downtime_minutes > _MOULD_RCA_THRESHOLD_MINUTES
+    )
+    if is_major:
+        linked_rca = (
+            db.query(MouldRCA)
+            .filter(
+                MouldRCA.mould_breakdown_id == record.mould_breakdown_id,
+                MouldRCA.is_active == 1,
+            )
+            .first()
+        )
+        if linked_rca is None or (linked_rca.status or "").strip().upper() != "CLOSED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Breakdown '{record.breakdown_code}' exceeded {_MOULD_RCA_THRESHOLD_MINUTES} minutes. "
+                    "RCA must be submitted by Engineer and approved/closed by Admin before Production Engineer sign-off."
+                ),
+            )
 
     now = datetime.now()
     record.production_incharge_sig = (
@@ -596,7 +691,7 @@ def close_mould_breakdown_put(
     breakdown_identifier: str,
     payload: MouldBreakdownCloseIn,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_require_close),
+    current_user: User = Depends(get_current_user),
 ) -> MouldBreakdownSingleResponse:
     return _close_breakdown_impl(breakdown_identifier, payload, db, current_user)
 
@@ -606,7 +701,7 @@ def close_mould_breakdown_patch(
     breakdown_identifier: str,
     payload: MouldBreakdownCloseIn,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_require_close),
+    current_user: User = Depends(get_current_user),
 ) -> MouldBreakdownSingleResponse:
     return _close_breakdown_impl(breakdown_identifier, payload, db, current_user)
 
