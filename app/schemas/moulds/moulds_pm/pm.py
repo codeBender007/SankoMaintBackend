@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
@@ -230,6 +230,12 @@ class MouldPMInspectionDraftIn(BaseModel):
         max_length=20,
         validation_alias=AliasChoices("period_key", "periodKey"),
     )
+    day_number: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("day_number", "dayNumber", "activeDay"),
+    )
     inspection_date: Optional[date] = Field(
         default=None,
         validation_alias=AliasChoices("inspection_date", "inspectionDate", "date"),
@@ -252,9 +258,30 @@ class MouldPMInspectionDraftIn(BaseModel):
     )
 
 
+class MouldPMDayActionIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    day_number: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("day_number", "dayNumber", "activeDay"),
+    )
+    spare_parts: Optional[List[MouldPMSparePartIn]] = Field(
+        default=None,
+        validation_alias=AliasChoices("spare_parts", "spare_parts_used", "spareParts"),
+    )
+
+
 class MouldPMRejectIn(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+    day_number: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=31,
+        validation_alias=AliasChoices("day_number", "dayNumber", "activeDay"),
+    )
     rejection_remarks: str = Field(
         ...,
         min_length=1,
@@ -270,6 +297,20 @@ class MouldPMRejectIn(BaseModel):
     @classmethod
     def _strip_remarks(cls, v: object) -> str:
         return str(v or "").strip()
+
+
+class MouldPMDayStateOut(BaseModel):
+    status: str
+    performed_by: Optional[int] = None
+    performed_by_name: Optional[str] = None
+    verified_by: Optional[int] = None
+    verified_by_name: Optional[str] = None
+    approved_by: Optional[int] = None
+    approved_by_name: Optional[str] = None
+    rejection_remarks: Optional[str] = None
+    submitted_at: Optional[str] = None
+    verified_at: Optional[str] = None
+    approved_at: Optional[str] = None
 
 
 class MouldPMInspectionOut(BaseModel):
@@ -304,6 +345,11 @@ class MouldPMInspectionOut(BaseModel):
     updated_at: Optional[datetime] = None
     responses: List[MouldPMResponseOut] = Field(default_factory=list)
     spare_parts: List[MouldPMSparePartOut] = Field(default_factory=list)
+    day_statuses: Dict[str, str] = Field(default_factory=dict)
+    day_verified_by: Dict[str, str] = Field(default_factory=dict)
+    day_approved_by: Dict[str, str] = Field(default_factory=dict)
+    day_rejection_remarks: Dict[str, str] = Field(default_factory=dict)
+    day_details: Dict[str, MouldPMDayStateOut] = Field(default_factory=dict)
 
 
 class MouldPMInspectionSingleResponse(BaseModel):
